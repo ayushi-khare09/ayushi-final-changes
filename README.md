@@ -10,7 +10,7 @@ A student describes a project idea in 2–3 lines. Four AI agents turn it into a
 | **1** – Research, architecture, student onboarding, idea submission | Done |
 | **2** – Feasibility, scope, technology and planning agents; end-to-end validation | Done |
 | **3** – Risk agent, mentor check-ins, progress tracking with plan adjustment, documentation | Done |
-| **4** – Faculty dashboard, end-to-end testing, prompt tuning, final documentation | Done: faculty dashboard with health and mentor summaries, end-to-end test, smarter retries. Project report and final deck are done (`docs/Stratum_Project_Report.docx`, `docs/STRATUM_Milestone_4_Final.pptx`). |
+| **4** – Faculty dashboard, end-to-end testing, prompt tuning, final documentation | Done: faculty dashboard with health and mentor summaries, end-to-end test, smarter retries. Project report and final deck are done. |
 
 ## Changes on 5 December 2026
 
