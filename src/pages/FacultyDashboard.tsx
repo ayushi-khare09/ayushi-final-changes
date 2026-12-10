@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import {
-  Activity, AlertTriangle, ArrowRight, Bell, BellRing, CalendarDays, Check, ChevronLeft, ChevronRight,
-  CircleCheck, Clock3, FileCheck2, FolderKanban, Info, LayoutDashboard, MessageSquareText, Pencil,
+  Activity, AlertTriangle, ArrowRight, Bell, BellRing, CalendarDays, Check, ChevronLeft, ChevronRight, CircleAlert, LoaderCircle,
+  CircleCheck, Clock3, FileCheck2, FolderKanban, Info, Pencil,
   Printer, Search, Send, Sparkles, Users, X,
 } from 'lucide-react'
 import {
@@ -20,15 +20,15 @@ import { load, save } from '../lib/storage'
 import { weekDeadline } from '../lib/weekTasks'
 import { api, isDemoMode } from '../services/api'
 import type {
-  DoubtSession, FacultyMember, FacultyProjectView, FacultyReview, FacultyRequest,
-  MentorMessage, ProjectDomain,
+  DoubtSession, DoubtSessionNotification, FacultyInsight, FacultyMember, FacultyProjectView, FacultyReview, FacultyRequest,
+  ProjectDomain,
 } from '../types/models'
 
 type Row = FacultyProjectView & { health: ProjectHealth }
-type TabId = 'overview' | 'students' | 'projects' | 'messages' | 'reviews' | 'sessions' | 'insights' | 'calendar' | 'reports'
+type TabId = 'overview' | 'students' | 'projects' | 'reviews' | 'sessions' | 'insights' | 'calendar' | 'reports'
 
 const TAB_LABELS: Record<TabId, string> = {
-  overview: 'Overview', students: 'Students', projects: 'Projects', messages: 'Messages',
+  overview: 'Overview', students: 'Students', projects: 'Projects',
   reviews: 'Review center', sessions: 'Doubt sessions', insights: 'AI insights',
   calendar: 'Calendar', reports: 'Reports',
 }
@@ -54,7 +54,6 @@ export function lastUpdateText(health: ProjectHealth) {
 }
 
 const shortDate = (value: string) => new Date(value).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
-const sessionKey = (facultyId: string) => `faculty-sessions:${facultyId}`
 const reviewKey = (facultyId: string) => `faculty-reviews:${facultyId}`
 const notificationStateKey = (facultyId: string) => `faculty-notifications:${facultyId}`
 
@@ -63,6 +62,8 @@ export default function FacultyDashboard() {
   const [params, setParams] = useSearchParams()
   const tab = (Object.keys(TAB_LABELS).includes(params.get('tab') ?? '') ? params.get('tab') : 'overview') as TabId
   const [views, setViews] = useState<FacultyProjectView[] | null>(null)
+  const [doubtSessions, setDoubtSessions] = useState<DoubtSession[]>([])
+  const [doubtNotifications, setDoubtNotifications] = useState<DoubtSessionNotification[]>([])
   const [me, setMe] = useState<FacultyMember | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notificationOpen, setNotificationOpen] = useState(false)
@@ -80,16 +81,39 @@ export default function FacultyDashboard() {
     return () => { cancelled = true }
   }, [])
 
+  useEffect(() => {
+    let cancelled = false
+    const refresh = () => Promise.all([api.listDoubtSessions(), api.listDoubtSessionNotifications()]).then(([sessions, notices]) => {
+      if (!cancelled) { setDoubtSessions(sessions); setDoubtNotifications(notices) }
+    }).catch(() => undefined)
+    void refresh()
+    const timer = window.setInterval(refresh, 15000)
+    window.addEventListener('focus', refresh)
+    return () => { cancelled = true; window.clearInterval(timer); window.removeEventListener('focus', refresh) }
+  }, [user?.id])
+
   const allRows = useMemo<Row[]>(() => (views ?? [])
     .map(view => ({ ...view, health: projectHealth({ project: view.project, run: view.run, progress: view.progress, lastMessageAt: view.lastMessageAt }) }))
     .sort((a, b) => ORDER[a.health.status] - ORDER[b.health.status] || a.health.score - b.health.score), [views])
 
   const mine = allRows.filter(row => row.mentor?.id === user?.id)
 
-  const notifications = useMemo<FacultyRequest[]>(() => allRows
-    .filter(row => row.mentor?.id === user?.id)
-    .filter(row => row.lastMessageAt || row.lastCheckInAt)
-    .map(row => {
+  const notifications = useMemo<FacultyRequest[]>(() => {
+    const assigned = allRows.filter(row => row.mentor?.id === user?.id)
+    const submissions: FacultyRequest[] = assigned.map(row => {
+      const id = `submission-${row.project.id}`
+      const override = notificationOverrides[id] ?? {}
+      return {
+        id, projectId: row.project.id, studentId: row.student.id,
+        studentName: row.student.name, projectTitle: row.project.title,
+        category: 'submission', message: `${row.student.name} submitted this project idea for review.`,
+        priority: 'medium', createdAt: row.project.createdAt,
+        read: Boolean(override.read), dismissed: Boolean(override.dismissed),
+      }
+    })
+    const activity: FacultyRequest[] = assigned
+      .filter(row => row.lastMessageAt || row.lastCheckInAt)
+      .map(row => {
       const at = row.lastCheckInAt || row.lastMessageAt || row.project.createdAt
       const category: FacultyRequest['category'] = row.lastCheckInAt ? 'update' : 'message'
       const override = notificationOverrides[`n-${row.project.id}`] ?? {}
@@ -102,14 +126,22 @@ export default function FacultyDashboard() {
         priority: (row.health.status === 'at-risk' ? 'high' : row.health.status === 'needs-attention' ? 'medium' : 'low') as FacultyRequest['priority'],
         createdAt: at, read: Boolean(override.read), dismissed: Boolean(override.dismissed),
       }
+      })
+    // Session events stay in the timeline for both people, but don't alert a user
+    // about an action they just performed themselves.
+    const doubtNotices: FacultyRequest[] = doubtNotifications.filter(notice => notice.actorId !== user?.id && notice.actorName !== user?.name).map(notice => {
+      const id = `doubt-event-${notice.id}`
+      const override = notificationOverrides[id] ?? {}
+      return { id, projectId: notice.projectId, studentId: notice.studentId, studentName: notice.studentName, projectTitle: notice.projectTitle, category: 'doubt', message: notice.message, priority: 'medium', createdAt: notice.createdAt, read: Boolean(notice.readAt) || Boolean(override.read), dismissed: Boolean(override.dismissed) }
     })
+    return [...submissions, ...activity, ...doubtNotices]
     .filter(item => !item.dismissed)
-    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)), [allRows, notificationOverrides, user?.id])
+    .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt))
+  }, [allRows, doubtNotifications, notificationOverrides, user?.id])
 
   useEffect(() => {
-    if (notifications.length && !loginPopup) {
-      const shown = sessionStorage.getItem(`faculty-popup:${user?.id}`)
-      if (!shown) setLoginPopup(true)
+    if (notifications.some(item => !item.read) && !loginPopup) {
+      setLoginPopup(true)
     }
   }, [notifications.length, loginPopup, user?.id])
 
@@ -125,14 +157,29 @@ export default function FacultyDashboard() {
     const next = { ...notificationOverrides, [id]: { ...notificationOverrides[id], ...patch } }
     setNotificationOverrides(next)
     save(notificationStateKey(user.id), next)
+    const eventId = id.startsWith('doubt-event-') ? id.slice('doubt-event-'.length) : null
+    if (eventId && patch.read) {
+      void api.markDoubtSessionNotificationRead(eventId).catch(() => undefined)
+      setDoubtNotifications(current => current.map(notice => notice.id === eventId ? { ...notice, readAt: notice.readAt ?? new Date().toISOString() } : notice))
+    }
   }
   const markAllRead = () => {
-    notifications.forEach(item => saveNotificationOverride(item.id, { read: true }))
+    if (!user) return
+    const next = { ...notificationOverrides }
+    notifications.forEach(item => { next[item.id] = { ...next[item.id], read: true } })
+    setNotificationOverrides(next)
+    save(notificationStateKey(user.id), next)
+    void api.markAllDoubtSessionNotificationsRead().catch(() => undefined)
+    setDoubtNotifications(current => current.map(notice => ({ ...notice, readAt: notice.readAt ?? new Date().toISOString() })))
   }
   const closeLoginPopup = () => {
-    if (user) sessionStorage.setItem(`faculty-popup:${user.id}`, '1')
+    markAllRead()
     setLoginPopup(false)
   }
+
+  const notificationHref = (item: FacultyRequest) => item.category === 'submission'
+    ? `/faculty?tab=students&projectId=${encodeURIComponent(item.projectId)}&q=${encodeURIComponent(item.studentName)}`
+    : `/faculty/projects/${item.projectId}`
 
   if (views === null) return <PageLoading message="Loading faculty workspace…" />
 
@@ -156,8 +203,6 @@ export default function FacultyDashboard() {
             <Bell size={18} />{notifications.filter(item => !item.read).length > 0 && <b>{notifications.filter(item => !item.read).length}</b>}
           </button>
           {notificationOpen && <div onMouseEnter={() => setNotificationHovered(true)} onMouseLeave={() => setNotificationHovered(false)}><NotificationDropdown notifications={notifications} onRead={saveNotificationOverride} onReadAll={markAllRead} onDismiss={saveNotificationOverride} /></div>}
-          <button type="button" className="button button-primary" onClick={() => setTab('students')}><Users size={15} /> View students</button>
-          <button type="button" className="button button-ghost" onClick={() => setTab('insights')}><Sparkles size={15} /> AI insights</button>
         </div>
       </header>
 
@@ -165,26 +210,13 @@ export default function FacultyDashboard() {
       {isDemoMode && <p className="auth-note faculty-note"><Info size={14} /> Demo mode: data is stored securely in this browser for the signed-in demo accounts.</p>}
       {me && <MentorProfileBar me={me} count={mine.length} onSaved={profileSaved} />}
 
-      <nav className="faculty-tab-bar" aria-label="Faculty workspace sections">
-        {(Object.keys(TAB_LABELS) as TabId[]).map(id => (
-          <button key={id} type="button" className={tab === id ? 'active' : ''} aria-current={tab === id ? 'page' : undefined} onClick={() => setTab(id)}>
-            {id === 'overview' ? <LayoutDashboard size={16} /> : id === 'students' ? <Users size={16} /> :
-              id === 'projects' ? <FolderKanban size={16} /> : id === 'messages' ? <MessageSquareText size={16} /> :
-              id === 'reviews' ? <FileCheck2 size={16} /> : id === 'sessions' ? <CalendarDays size={16} /> :
-              id === 'insights' ? <Sparkles size={16} /> : id === 'calendar' ? <CalendarDays size={16} /> : <Printer size={16} />}
-            <span>{TAB_LABELS[id]}</span>
-          </button>
-        ))}
-      </nav>
-
       {tab === 'overview' && <Overview rows={mine.length ? mine : allRows} allRows={allRows} onTab={setTab} />}
-      {tab === 'students' && <StudentManagement rows={mine.length ? mine : allRows} />}
+      {tab === 'students' && <StudentManagement rows={mine.length ? mine : allRows} targetProjectId={params.get('projectId') ?? ''} />}
       {tab === 'projects' && <ProjectMonitoring rows={mine.length ? mine : allRows} />}
-      {tab === 'messages' && <FacultyMessaging rows={mine.length ? mine : allRows} />}
       {tab === 'reviews' && <ReviewCenter rows={mine.length ? mine : allRows} facultyId={user?.id ?? ''} />}
-      {tab === 'sessions' && <DoubtSessions rows={mine.length ? mine : allRows} facultyId={user?.id ?? ''} />}
+      {tab === 'sessions' && <DoubtSessions rows={mine.length ? mine : allRows} sessions={doubtSessions} notifications={doubtNotifications} onSessionsChange={setDoubtSessions} />}
       {tab === 'insights' && <AIInsights rows={mine.length ? mine : allRows} />}
-      {tab === 'calendar' && <AcademicCalendar rows={mine.length ? mine : allRows} facultyId={user?.id ?? ''} />}
+      {tab === 'calendar' && <AcademicCalendar rows={mine.length ? mine : allRows} sessions={doubtSessions} />}
       {tab === 'reports' && <FacultyReports rows={mine.length ? mine : allRows} />}
 
       {loginPopup && notifications.length > 0 && (
@@ -193,21 +225,20 @@ export default function FacultyDashboard() {
             <div className="faculty-popup-icon"><BellRing size={21} /></div>
             <button type="button" className="faculty-popup-close" aria-label="Close notifications" onClick={closeLoginPopup}><X size={18} /></button>
             <p className="faculty-eyebrow">STUDENT UPDATE</p>
-            <h2 id="faculty-popup-title">{notifications.filter(item => !item.read).length} unread {notifications.filter(item => !item.read).length === 1 ? 'request' : 'requests'}</h2>
+            <h2 id="faculty-popup-title">{notifications.filter(item => !item.read).length} new {notifications.filter(item => !item.read).length === 1 ? 'notification' : 'notifications'}</h2>
             <div className="faculty-popup-list">
-              {notifications.slice(0, 3).map(item => (
+              {notifications.filter(item => !item.read).slice(0, 3).map(item => (
                 <article key={item.id}>
                   <div><strong>{item.studentName}</strong><span className={`priority priority-${item.priority}`}>{item.priority}</span></div>
                   <p>{item.message}</p>
                   <small>{item.projectTitle} · {shortDate(item.createdAt)}</small>
                   <div className="faculty-popup-actions">
-                    <Link className="button button-primary button-small" to={`/faculty/projects/${item.projectId}`} onClick={closeLoginPopup}>View details</Link>
-                    <button type="button" className="button button-ghost button-small" onClick={() => { saveNotificationOverride(item.id, { read: true }); setTab('messages') }}>Reply</button>
+                    <Link className="button button-primary button-small" to={notificationHref(item)} onClick={() => { saveNotificationOverride(item.id, { read: true }); closeLoginPopup() }}>{item.category === 'submission' ? 'View in Students' : 'View details'}</Link>
                   </div>
                 </article>
               ))}
             </div>
-            <button type="button" className="link-button faculty-popup-mark" onClick={markAllRead}>Mark all as read</button>
+            <button type="button" className="link-button faculty-popup-mark" onClick={() => { markAllRead(); setLoginPopup(false) }}>Mark all as read</button>
           </section>
         </div>
       )}
@@ -229,10 +260,10 @@ function NotificationDropdown({ notifications, onRead, onReadAll, onDismiss }: {
         <div>
           <strong>{item.studentName}</strong>
           <p>{item.message}</p>
-          <small>{shortDate(item.createdAt)}</small>
+          <small>{item.projectTitle} · {shortDate(item.createdAt)}</small>
         </div>
         <div className="notification-actions">
-          <Link to={`/faculty/projects/${item.projectId}`} onClick={() => onRead(item.id, { read: true })} aria-label={`Open ${item.projectTitle}`}><ArrowRight size={14} /></Link>
+          <Link to={item.category === 'submission' ? `/faculty?tab=students&projectId=${encodeURIComponent(item.projectId)}&q=${encodeURIComponent(item.studentName)}` : `/faculty/projects/${item.projectId}`} onClick={() => onRead(item.id, { read: true })} aria-label={`Open ${item.projectTitle}`}><ArrowRight size={14} /></Link>
           <button type="button" onClick={() => onDismiss(item.id, { dismissed: true })} aria-label="Dismiss notification"><X size={14} /></button>
         </div>
       </article>
@@ -313,8 +344,9 @@ function RecentPriorityRows({ rows }: { rows: Row[] }) {
   </section>
 }
 
-function StudentManagement({ rows }: { rows: Row[] }) {
+function StudentManagement({ rows, targetProjectId }: { rows: Row[]; targetProjectId: string }) {
   const [params, setParams] = useSearchParams()
+  const targetRowRef = useRef<HTMLTableRowElement>(null)
   const filters: FacultyFilters = {
     query: params.get('q') ?? '', course: params.get('course') ?? '', year: params.get('year') ?? '',
     status: FILTERS.some(item => item.id === params.get('status')) ? (params.get('status') as StatusFilter) : 'all',
@@ -337,6 +369,12 @@ function StudentManagement({ rows }: { rows: Row[] }) {
   const safePage = Math.min(page, pageCount)
   const paged = shown.slice((safePage - 1) * pageSize, safePage * pageSize)
 
+  useEffect(() => {
+    if (targetProjectId && paged.some(row => row.project.id === targetProjectId)) {
+      targetRowRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+  }, [targetProjectId, paged.length])
+
   return <section className="panel">
     <div className="panel-head"><div><p className="faculty-eyebrow">STUDENT DIRECTORY</p><h2>Student management</h2></div><span className="faculty-count">{shown.length} of {rows.length} projects</span></div>
     <div className="faculty-toolbar" role="search">
@@ -349,7 +387,7 @@ function StudentManagement({ rows }: { rows: Row[] }) {
     </div>
     {paged.length ? <div className="table-scroll"><table className="data-table faculty-table">
       <thead><tr><th>Student</th><th>Project</th><th>Progress</th><th>Milestone</th><th>Status</th><th>Last activity</th></tr></thead>
-      <tbody>{paged.map(row => <tr key={row.project.id}>
+      <tbody>{paged.map(row => <tr key={row.project.id} ref={row.project.id === targetProjectId ? targetRowRef : undefined} className={row.project.id === targetProjectId ? 'faculty-target-row' : undefined}>
         <td><strong className="cell-strong">{row.student.name}</strong><span className="cell-sub">{row.student.rollNumber ? `${row.student.rollNumber} · ` : ''}{row.student.course ?? row.student.email}</span></td>
         <td><Link to={`/faculty/projects/${row.project.id}`}>{row.project.title}</Link><span>{domainLabel(row)}</span></td>
         <td><span className="table-progress"><span className="mini-progress"><span style={{ width: `${row.health.summary.milestonePercent}%` }} /></span><b>{row.health.summary.milestonePercent}%</b></span></td>
@@ -378,61 +416,13 @@ function ProjectMonitoring({ rows }: { rows: Row[] }) {
   </section>
 }
 
-function FacultyMessaging({ rows }: { rows: Row[] }) {
-  const [selected, setSelected] = useState(rows[0]?.project.id ?? '')
-  const [messages, setMessages] = useState<MentorMessage[]>([])
-  const [draft, setDraft] = useState('')
-  const [query, setQuery] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const selectedRow = rows.find(row => row.project.id === selected)
-
-  useEffect(() => {
-    if (!selected) return
-    let cancelled = false
-    api.getMentorMessages(selected).then(list => { if (!cancelled) setMessages(list) }).catch(e => { if (!cancelled) setError(errorMessage(e)) })
-    return () => { cancelled = true }
-  }, [selected])
-
-  const send = async (event: FormEvent) => {
-    event.preventDefault()
-    if (!draft.trim() || busy) return
-    setBusy(true)
-    setError(null)
-    try {
-      const message = await api.sendFacultyMessage(selected, draft)
-      setMessages(current => [...current, message])
-      setDraft('')
-    } catch (e) { setError(errorMessage(e)) } finally { setBusy(false) }
-  }
-  const filtered = rows.filter(row => `${row.student.name} ${row.project.title}`.toLowerCase().includes(query.toLowerCase()))
-
-  return <section className="faculty-messaging panel">
-    <aside className="faculty-conversation-list">
-      <div className="faculty-conversation-search"><Search size={15} /><input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search conversations" /></div>
-      {filtered.length ? filtered.map(row => <button type="button" key={row.project.id} className={selected === row.project.id ? 'active' : ''} onClick={() => setSelected(row.project.id)}>
-        <span className="avatar-fallback">{row.student.name.split(' ').map(part => part[0]).slice(0, 2).join('')}</span>
-        <span><strong>{row.student.name}</strong><small>{row.project.title}</small></span>
-        {row.lastMessageAt && <i>{shortDate(row.lastMessageAt)}</i>}
-      </button>) : <p className="panel-empty">No conversations found.</p>}
-    </aside>
-    <div className="faculty-conversation">
-      {selectedRow ? <>
-        <header><div><strong>{selectedRow.student.name}</strong><span>{selectedRow.project.title}</span></div><Link className="button button-ghost button-small" to={`/faculty/projects/${selectedRow.project.id}`}>Open project</Link></header>
-        <div className="faculty-message-thread">
-          {messages.length ? messages.map(message => <article key={message.id} className={message.role === 'mentor' ? 'faculty' : 'student'}><p>{message.text}</p><time>{new Date(message.createdAt).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })}</time></article>) : <p className="panel-empty">No previous messages. Start the conversation.</p>}
-        </div>
-        {error && <p className="form-error" role="alert">{error}</p>}
-        <form className="faculty-message-form" onSubmit={send}><label className="visually-hidden" htmlFor="faculty-reply">Reply</label><textarea id="faculty-reply" rows={3} value={draft} onChange={event => setDraft(event.target.value)} placeholder={`Reply to ${selectedRow.student.name}`} /><button type="submit" className="button button-primary" disabled={!draft.trim() || busy}><Send size={15} /> {busy ? 'Sending…' : 'Send reply'}</button></form>
-      </> : <p className="panel-empty">Select a student conversation.</p>}
-    </div>
-  </section>
-}
-
 function ReviewCenter({ rows, facultyId }: { rows: Row[]; facultyId: string }) {
   const [reviews, setReviews] = useState<FacultyReview[]>(() => load<FacultyReview[]>(reviewKey(facultyId), []))
   const [selected, setSelected] = useState(rows[0]?.project.id ?? '')
   const [comments, setComments] = useState('')
+  const [ideaNotes, setIdeaNotes] = useState<import('../types/models').FacultyNote[]>([])
+  const [savingIdea, setSavingIdea] = useState(false)
+  const [sendingMessage, setSendingMessage] = useState(false)
   const [reportCache, setReportCache] = useState<Record<string, import('../types/models').ProjectReport[]>>({})
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -442,7 +432,14 @@ function ReviewCenter({ rows, facultyId }: { rows: Row[]; facultyId: string }) {
     if (!selected) return
     let cancelled = false
     setLoading(true)
-    api.listFacultyReports(selected).then(list => { if (!cancelled) setReportCache(current => ({ ...current, [selected]: list })) }).catch(e => { if (!cancelled) setError(errorMessage(e)) }).finally(() => { if (!cancelled) setLoading(false) })
+    Promise.all([api.listFacultyReports(selected), api.getFacultyProject(selected)])
+      .then(([list, view]) => {
+        if (cancelled) return
+        setReportCache(current => ({ ...current, [selected]: list }))
+        setIdeaNotes(view?.notes ?? [])
+      })
+      .catch(e => { if (!cancelled) setError(errorMessage(e)) })
+      .finally(() => { if (!cancelled) setLoading(false) })
     return () => { cancelled = true }
   }, [selected])
 
@@ -453,39 +450,79 @@ function ReviewCenter({ rows, facultyId }: { rows: Row[]; facultyId: string }) {
     setReviews(all)
     save(reviewKey(facultyId), all)
   }
+  const reviewIdea = async (decision: Extract<FacultyReview['decision'], 'approved' | 'changes-requested' | 'rejected'>) => {
+    if (!selected || savingIdea) return
+    const label = decision === 'approved' ? 'Accepted' : decision === 'changes-requested' ? 'Changes requested' : 'Rejected'
+    setSavingIdea(true)
+    setError(null)
+    try {
+      const note = await api.addFacultyNote(selected, `Project idea review: ${label}.${comments.trim() ? ` Faculty comments: ${comments.trim()}` : ''}`)
+      setIdeaNotes(current => [note, ...current])
+      setComments('')
+    } catch (e) { setError(errorMessage(e)) } finally { setSavingIdea(false) }
+  }
+  const sendReviewMessage = async () => {
+    if (!selected || !comments.trim() || sendingMessage) return
+    setSendingMessage(true); setError(null)
+    try {
+      const note = await api.addFacultyNote(selected, comments.trim())
+      setIdeaNotes(current => [note, ...current])
+      setComments('')
+    } catch (e) { setError(errorMessage(e)) } finally { setSendingMessage(false) }
+  }
+  const latestIdeaReview = ideaNotes.find(note => note.text.startsWith('Project idea review:'))
 
   return <section className="faculty-review-layout">
     <aside className="panel faculty-review-projects"><div className="panel-head"><h2>Submissions</h2></div>{rows.map(row => <button type="button" key={row.project.id} className={selected === row.project.id ? 'active' : ''} onClick={() => setSelected(row.project.id)}><strong>{row.project.title}</strong><span>{row.student.name}</span></button>)}</aside>
     <section className="panel faculty-review-detail">
       {selectedRow ? <>
         <div className="panel-head"><div><p className="faculty-eyebrow">PROJECT REVIEW</p><h2>{selectedRow.project.title}</h2></div><HealthBadge health={selectedRow.health} /></div>
+        <article className="faculty-submission faculty-idea-review">
+          <div><strong>Student project idea</strong><span>Submitted {new Date(selectedRow.project.createdAt).toLocaleDateString()}</span></div>
+          <p className="faculty-idea-description">{selectedRow.project.description}</p>
+          {latestIdeaReview && <span className={`review-status review-${latestIdeaReview.text.includes('Accepted') ? 'approved' : latestIdeaReview.text.includes('Rejected') ? 'rejected' : 'changes-requested'}`}>{latestIdeaReview.text.split('.')[0]}</span>}
+          <label className="faculty-review-comments">Review comments<textarea rows={3} maxLength={850} value={comments} onChange={event => setComments(event.target.value)} placeholder="Add feedback or explain the decision…" /></label>
+          <div className="faculty-review-actions">
+            <button type="button" className="button button-ghost button-small" onClick={() => void sendReviewMessage()} disabled={!comments.trim() || sendingMessage}><Send size={14} /> {sendingMessage ? 'Sending…' : 'Send message'}</button>
+            <button type="button" className="button button-primary button-small" onClick={() => void reviewIdea('approved')} disabled={savingIdea}><Check size={14} /> {savingIdea ? 'Saving…' : 'Accept idea'}</button>
+            <button type="button" className="button button-ghost button-small" onClick={() => void reviewIdea('changes-requested')} disabled={savingIdea}><Pencil size={14} /> Request changes</button>
+            <button type="button" className="button button-danger button-small" onClick={() => void reviewIdea('rejected')} disabled={savingIdea}><X size={14} /> Reject idea</button>
+          </div>
+        </article>
+        <h3 className="panel-subhead">Student reports</h3>
         {loading ? <p className="panel-empty">Loading submissions…</p> : reports.length ? reports.map(report => {
           const review = reviews.find(item => item.projectId === selected && item.kind === report.kind)
           return <article className="faculty-submission" key={report.id}><div><strong>{report.kind === 'synopsis' ? 'Synopsis' : report.kind === 'methodology' ? 'Methodology' : report.kind === 'progress' ? 'Progress report' : 'Final report'}</strong><span>Submitted {new Date(report.createdAt).toLocaleString()}</span></div><p>{report.content.slice(0, 700)}{report.content.length > 700 ? '…' : ''}</p>{review && <span className={`review-status review-${review.decision}`}>{review.decision.replace('-', ' ')}</span>}<div className="faculty-review-actions"><button type="button" className="button button-primary button-small" onClick={() => saveDecision(report.kind, 'approved')}><Check size={14} /> Approve</button><button type="button" className="button button-ghost button-small" onClick={() => saveDecision(report.kind, 'changes-requested')}><Pencil size={14} /> Request changes</button><button type="button" className="button button-danger button-small" onClick={() => saveDecision(report.kind, 'rejected')}><X size={14} /> Reject</button></div></article>
         }) : <p className="panel-empty">No reports have been submitted for this project.</p>}
-        <label className="faculty-review-comments">Review comments<textarea rows={4} value={comments} onChange={event => setComments(event.target.value)} placeholder="Add improvement suggestions or a decision rationale…" /></label>
         {error && <p className="form-error" role="alert">{error}</p>}
       </> : <p className="panel-empty">Select a project to review.</p>}
     </section>
   </section>
 }
 
-function DoubtSessions({ rows, facultyId }: { rows: Row[]; facultyId: string }) {
-  const [sessions, setSessions] = useState<DoubtSession[]>(() => load<DoubtSession[]>(sessionKey(facultyId), []))
+function DoubtSessions({ rows, sessions, notifications, onSessionsChange }: { rows: Row[]; sessions: DoubtSession[]; notifications: DoubtSessionNotification[]; onSessionsChange: (items: DoubtSession[]) => void }) {
   const [projectId, setProjectId] = useState(rows[0]?.project.id ?? '')
   const [topic, setTopic] = useState('')
   const [scheduledAt, setScheduledAt] = useState('')
-
-  const persist = (next: DoubtSession[]) => { setSessions(next); save(sessionKey(facultyId), next) }
-  const submit = (event: FormEvent) => {
+  const [sessionError, setSessionError] = useState('')
+  const [saving, setSaving] = useState(false)
+  const submit = async (event: FormEvent) => {
     event.preventDefault()
     const row = rows.find(item => item.project.id === projectId)
     if (!row || !topic.trim() || !scheduledAt) return
-    persist([{ id: `session-${Date.now()}`, projectId, studentId: row.student.id, studentName: row.student.name, projectTitle: row.project.title, topic: topic.trim(), requestedAt: new Date().toISOString(), scheduledAt: new Date(scheduledAt).toISOString(), status: 'pending', notes: '' }, ...sessions])
-    setTopic('')
-    setScheduledAt('')
+    setSaving(true); setSessionError('')
+    try { const created = await api.createDoubtSession(projectId, topic.trim(), new Date(scheduledAt).toISOString()); onSessionsChange([created, ...sessions]); setTopic(''); setScheduledAt('') }
+    catch (error) { setSessionError(errorMessage(error)) }
+    finally { setSaving(false) }
   }
-  const update = (id: string, patch: Partial<DoubtSession>) => persist(sessions.map(item => item.id === id ? { ...item, ...patch } : item))
+  const complete = async (id: string) => {
+    try { const updated = await api.completeDoubtSession(id); onSessionsChange(sessions.map(item => item.id === id ? updated : item)) }
+    catch (error) { setSessionError(errorMessage(error)) }
+  }
+  const respondToTimeChange = async (id: string, decision: 'accepted' | 'rejected') => {
+    try { const updated = await api.respondToDoubtSessionTimeChange(id, decision); onSessionsChange(sessions.map(item => item.id === id ? updated : item)) }
+    catch (error) { setSessionError(errorMessage(error)) }
+  }
 
   return <div className="faculty-sessions-layout">
     <section className="panel">
@@ -494,15 +531,17 @@ function DoubtSessions({ rows, facultyId }: { rows: Row[]; facultyId: string }) 
         <label>Student project<select value={projectId} onChange={event => setProjectId(event.target.value)}>{rows.map(row => <option key={row.project.id} value={row.project.id}>{row.student.name} · {row.project.title}</option>)}</select></label>
         <label>Discussion topic<input value={topic} onChange={event => setTopic(event.target.value)} placeholder="e.g. milestone 2 architecture" /></label>
         <label>Date and time<input type="datetime-local" value={scheduledAt} onChange={event => setScheduledAt(event.target.value)} /></label>
-        <button type="submit" className="button button-primary" disabled={!topic.trim() || !scheduledAt || !projectId}><CalendarDays size={15} /> Schedule session</button>
+        <button type="submit" className="button button-primary" disabled={!topic.trim() || !scheduledAt || !projectId || saving}><CalendarDays size={15} /> {saving ? 'Scheduling…' : 'Schedule session'}</button>
       </form>
+      {sessionError && <p className="form-error" role="alert">{sessionError}</p>}
     </section>
     <section className="panel">
       <div className="panel-head"><div><p className="faculty-eyebrow">REQUESTS & UPCOMING</p><h2>Doubt sessions</h2></div></div>
       {sessions.length ? <div className="faculty-session-list">{sessions.map(session => <article key={session.id}>
-        <div className="session-main"><strong>{session.studentName}</strong><span>{session.projectTitle}</span><p>{session.topic}</p></div>
+        <div className="session-main"><strong>{session.studentName}</strong><span>{session.projectTitle}</span><p>{session.topic}</p>{session.changeRequestStatus === 'pending' && session.requestedScheduledAt && <p className="session-time-request">Requested new time: {new Date(session.requestedScheduledAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</p>}</div>
         <div className="session-time"><Clock3 size={15} />{session.scheduledAt ? new Date(session.scheduledAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }) : 'Time pending'}<b className={`session-status session-${session.status}`}>{session.status}</b></div>
-        <div className="session-actions">{session.status === 'pending' && <><button type="button" className="button button-primary button-small" onClick={() => update(session.id, { status: 'accepted' })}>Accept</button><button type="button" className="button button-ghost button-small" onClick={() => update(session.id, { status: 'rejected' })}>Reject</button></>}{session.status === 'accepted' && <button type="button" className="button button-ghost button-small" onClick={() => update(session.id, { status: 'completed' })}>Mark completed</button>}</div>
+        <div className="session-actions"><span className="session-party-decision">Student response: {session.studentDecision}</span>{session.changeRequestStatus === 'pending' && session.requestedScheduledAt && <><button type="button" className="button button-primary button-small" onClick={() => void respondToTimeChange(session.id, 'accepted')}>Accept new time</button><button type="button" className="button button-ghost button-small" onClick={() => void respondToTimeChange(session.id, 'rejected')}>Keep original time</button></>}{session.status === 'accepted' && <button type="button" className="button button-ghost button-small" onClick={() => void complete(session.id)}>Mark completed</button>}</div>
+        {notifications.some(event => event.sessionId === session.id) && <details className="doubt-session-history"><summary>Session history ({notifications.filter(event => event.sessionId === session.id).length})</summary><ol>{notifications.filter(event => event.sessionId === session.id).slice().reverse().map(event => <li key={event.id}><span><strong>{event.actorName}</strong> · {event.message}</span><time>{new Date(event.createdAt).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}</time></li>)}</ol></details>}
       </article>)}</div> : <p className="panel-empty">No doubt sessions scheduled yet.</p>}
     </section>
   </div>
@@ -510,7 +549,9 @@ function DoubtSessions({ rows, facultyId }: { rows: Row[]; facultyId: string }) 
 
 function AIInsights({ rows }: { rows: Row[] }) {
   const [question, setQuestion] = useState('')
-  const [answer, setAnswer] = useState('')
+  const [answer, setAnswer] = useState<FacultyInsight | null>(null)
+  const [answerError, setAnswerError] = useState('')
+  const [answerLoading, setAnswerLoading] = useState(false)
   const insights = rows.map(row => {
     if (row.health.status === 'at-risk') return { row, title: 'Immediate guidance recommended', reason: row.health.reasons.join('. '), action: 'Schedule a check-in and unblock the oldest overdue milestone.' }
     if ((row.health.daysSinceActivity ?? 0) > 14) return { row, title: 'Student has not updated progress recently', reason: `Last update was ${lastUpdateText(row.health).toLowerCase()}.`, action: 'Send a progress reminder and ask for a concise check-in.' }
@@ -519,32 +560,50 @@ function AIInsights({ rows }: { rows: Row[] }) {
     return null
   }).filter((item): item is NonNullable<typeof item> => Boolean(item)).slice(0, 8)
 
-  const ask = (event: FormEvent) => {
+  const ask = async (event: FormEvent) => {
     event.preventDefault()
-    const q = question.toLowerCase()
-    if (/haven|not updated|inactive/.test(q)) {
-      const quiet = rows.filter(row => (row.health.daysSinceActivity ?? 0) > 14)
-      setAnswer(quiet.length ? `Students without a recent update: ${quiet.map(row => row.student.name).join(', ')}.` : 'No assigned student is inactive for more than 14 days.')
-    } else if (/delayed|at risk|behind/.test(q)) {
-      const delayed = rows.filter(row => row.health.status === 'at-risk')
-      setAnswer(delayed.length ? `Delayed projects: ${delayed.map(row => `${row.project.title} (${row.student.name})`).join(', ')}.` : 'No assigned project is currently delayed.')
-    } else if (/approval|awaiting|review/.test(q)) {
-      const pending = rows.filter(row => row.run?.status === 'completed' && !row.summary)
-      setAnswer(pending.length ? `Projects awaiting review: ${pending.map(row => row.project.title).join(', ')}.` : 'No project is awaiting a review right now.')
-    } else if (/summary|progress/.test(q)) {
-      const average = rows.length ? Math.round(rows.reduce((sum, row) => sum + row.health.summary.milestonePercent, 0) / rows.length) : 0
-      setAnswer(`Across ${rows.length} assigned projects, average planned milestone progress is ${average}%. ${rows.filter(row => row.health.status === 'at-risk').length} projects are at risk and ${rows.filter(row => row.health.status === 'needs-attention').length} need attention.`)
-    } else if (/guidance|immediate/.test(q)) {
-      const needs = rows.filter(row => row.health.status !== 'on-track')
-      setAnswer(needs.length ? `Students needing immediate guidance: ${needs.map(row => row.student.name).join(', ')}.` : 'All assigned students are currently on track.')
-    } else setAnswer('I can summarize delayed projects, inactive students, projects awaiting approval, students needing guidance, or overall assigned-student progress.')
+    setAnswer(null)
+    setAnswerError('')
+    setAnswerLoading(true)
+    try {
+      const result = await api.askFacultyInsight(question, rows.map(row => ({
+        id: row.project.id,
+        health: {
+          score: row.health.score,
+          status: row.health.status,
+          currentWeek: row.health.currentWeek,
+          overdueWeeks: row.health.overdueWeeks,
+          daysSinceActivity: row.health.daysSinceActivity,
+          reasons: row.health.reasons,
+          milestonePercent: row.health.summary.milestonePercent,
+          milestonesDone: row.health.summary.milestonesDone,
+          milestonesTotal: row.health.summary.milestonesTotal,
+        },
+      })))
+      setAnswer(result)
+    } catch (error) {
+      setAnswerError(errorMessage(error))
+    } finally {
+      setAnswerLoading(false)
+    }
   }
 
   return <div className="faculty-insights-layout">
     <section className="panel faculty-assistant">
       <div className="panel-head"><div><p className="faculty-eyebrow">AI FACULTY ASSISTANT</p><h2>Ask about your assigned students</h2></div><Sparkles size={18} /></div>
-      <form onSubmit={ask}><input value={question} onChange={event => setQuestion(event.target.value)} placeholder="Which students haven’t updated their progress?" /><button type="submit" className="button button-primary" disabled={!question.trim()}><Send size={15} /> Ask</button></form>
-      {answer && <div className="faculty-assistant-answer" role="status"><Sparkles size={16} /><p>{answer}</p></div>}
+      <p className="faculty-assistant-hint">Answers use current project plans, progress, check-ins and health data. Review the cited records before acting.</p>
+      <form onSubmit={ask}><input value={question} onChange={event => setQuestion(event.target.value)} placeholder="Ask a question about projects or student progress…" maxLength={500} /><button type="submit" className="button button-primary" disabled={!question.trim() || answerLoading}><Send size={15} /> Ask</button></form>
+      {answerLoading && <p className="faculty-insight-loading" role="status"><LoaderCircle className="spin" size={16} /> Checking project records and preparing an answer…</p>}
+      {answerError && <p className="form-error faculty-insight-error" role="alert"><CircleAlert size={15} /> {answerError}</p>}
+      {answer && <div className="faculty-insight-answer" role="status">
+        <div className="faculty-assistant-answer"><Sparkles size={16} /><p>{answer.answer}</p></div>
+        {answer.evidence.length > 0 && <section><strong>Evidence from project records</strong><ul>{answer.evidence.map((item, index) => {
+          const row = rows.find(candidate => candidate.project.id === item.projectId)
+          return <li key={`${item.projectId}-${index}`}><Link to={`/faculty/projects/${item.projectId}`}>{row?.student.name ?? 'Project'} · {row?.project.title ?? 'Open project'}</Link><span>{item.fact}</span></li>
+        })}</ul></section>}
+        {answer.recommendations.length > 0 && <section><strong>Recommended next steps</strong><ul>{answer.recommendations.map((item, index) => <li key={index}>{item}</li>)}</ul></section>}
+        {answer.caveats.length > 0 && <section><strong>Limitations to keep in mind</strong><ul>{answer.caveats.map((item, index) => <li key={index}>{item}</li>)}</ul></section>}
+      </div>}
     </section>
     <section className="panel">
       <div className="panel-head"><div><p className="faculty-eyebrow">ACTIVITY-BASED INSIGHTS</p><h2>Recommended actions</h2></div></div>
@@ -553,10 +612,9 @@ function AIInsights({ rows }: { rows: Row[] }) {
   </div>
 }
 
-function AcademicCalendar({ rows, facultyId }: { rows: Row[]; facultyId: string }) {
+function AcademicCalendar({ rows, sessions }: { rows: Row[]; sessions: DoubtSession[] }) {
   const [view, setView] = useState<'month' | 'list'>('month')
   const [filter, setFilter] = useState('all')
-  const sessions = load<DoubtSession[]>(sessionKey(facultyId), [])
   const now = new Date()
   const year = now.getFullYear()
   const month = now.getMonth()

@@ -16,6 +16,7 @@ db.exec(`PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS users(id TEXT PRIMARY KEY, name TEXT NOT NULL, email TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, created_at TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'student' CHECK(role IN ('student','faculty')));
 CREATE TABLE IF NOT EXISTS sessions(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS password_reset_tokens(id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL UNIQUE, expires_at INTEGER NOT NULL, created_at TEXT NOT NULL, used_at INTEGER);
 CREATE TABLE IF NOT EXISTS profiles(id TEXT PRIMARY KEY, user_id TEXT NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE, data TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, student_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE, data TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS runs(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, status TEXT NOT NULL, data TEXT NOT NULL, cancel_requested INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL);
@@ -26,10 +27,23 @@ CREATE TABLE IF NOT EXISTS mentor_summaries(project_id TEXT PRIMARY KEY REFERENC
 CREATE TABLE IF NOT EXISTS faculty_profiles(user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE, specializations TEXT NOT NULL DEFAULT '[]', capacity INTEGER NOT NULL DEFAULT 15);
 CREATE TABLE IF NOT EXISTS project_mentors(project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, method TEXT NOT NULL CHECK(method IN ('auto','manual')), assigned_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS faculty_notes(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, text TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS doubt_sessions(id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE, faculty_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, topic TEXT NOT NULL, scheduled_at TEXT NOT NULL, student_decision TEXT NOT NULL DEFAULT 'pending' CHECK(student_decision IN ('pending','accepted','rejected')), faculty_decision TEXT NOT NULL DEFAULT 'pending' CHECK(faculty_decision IN ('pending','accepted','rejected')), completed_at TEXT, requested_scheduled_at TEXT, change_request_status TEXT NOT NULL DEFAULT 'none' CHECK(change_request_status IN ('none','pending')), created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS doubt_session_notifications(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES doubt_sessions(id) ON DELETE CASCADE, recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, actor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, event TEXT NOT NULL CHECK(event IN ('scheduled','accepted','rejected','completed','change_requested','change_accepted','change_rejected')), message TEXT NOT NULL, created_at TEXT NOT NULL, read_at TEXT);
 CREATE INDEX IF NOT EXISTS ix_projects_student ON projects(student_id);
 CREATE INDEX IF NOT EXISTS ix_runs_project ON runs(project_id);
 CREATE INDEX IF NOT EXISTS ix_mentor_messages_project ON mentor_messages(project_id, created_at);
 CREATE INDEX IF NOT EXISTS ix_reports_project ON reports(project_id, created_at);`)
+
+const doubtNotificationSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='doubt_session_notifications'").get()?.sql ?? ''
+if (!doubtNotificationSchema.includes("'change_requested'")) {
+  db.exec(`BEGIN IMMEDIATE;
+    ALTER TABLE doubt_session_notifications RENAME TO doubt_session_notifications_old;
+    CREATE TABLE doubt_session_notifications(id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES doubt_sessions(id) ON DELETE CASCADE, recipient_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, actor_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, event TEXT NOT NULL CHECK(event IN ('scheduled','accepted','rejected','completed','change_requested','change_accepted','change_rejected')), message TEXT NOT NULL, created_at TEXT NOT NULL, read_at TEXT);
+    INSERT INTO doubt_session_notifications(id,session_id,recipient_id,actor_id,event,message,created_at,read_at)
+      SELECT id,session_id,recipient_id,actor_id,event,message,created_at,read_at FROM doubt_session_notifications_old;
+    DROP TABLE doubt_session_notifications_old;
+    COMMIT;`)
+}
 
 const reportsSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='reports'").get()?.sql ?? ''
 if (!reportsSchema.includes("'methodology'")) {
@@ -54,6 +68,13 @@ if (!reportsSchema.includes("'methodology'")) {
 // Databases created before faculty accounts existed get the role column; every old account is a student.
 const userColumns = db.prepare('PRAGMA table_info(users)').all().map((column) => column.name)
 if (!userColumns.includes('role')) db.exec("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'student' CHECK(role IN ('student','faculty'))")
+
+const doubtSessionColumns = db.prepare('PRAGMA table_info(doubt_sessions)').all().map((column) => column.name)
+if (!doubtSessionColumns.includes('requested_scheduled_at')) db.exec('ALTER TABLE doubt_sessions ADD COLUMN requested_scheduled_at TEXT')
+if (!doubtSessionColumns.includes('change_request_status')) db.exec("ALTER TABLE doubt_sessions ADD COLUMN change_request_status TEXT NOT NULL DEFAULT 'none'")
+// Faculty-created slots are already confirmed by the scheduler; only students
+// need to accept or reject the proposed time.
+db.exec("UPDATE doubt_sessions SET faculty_decision='accepted' WHERE faculty_decision='pending'")
 
 // Databases from before departments existed get the column; old faculty ask to set it on their dashboard.
 const facultyColumns = db.prepare('PRAGMA table_info(faculty_profiles)').all().map((column) => column.name)
@@ -89,6 +110,41 @@ export async function login({ email, password }) {
   const row = db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase())
   if (!row || !(await verifyPassword(password, row.password_hash))) throw Object.assign(new Error('Email or password is incorrect.'), { status: 401 })
   return createSession({ id: row.id, name: row.name, email: row.email, createdAt: row.created_at, role: row.role })
+}
+
+/** Save only a hash of a random, short-lived reset token. Unknown email returns null. */
+export function createPasswordResetToken(email, tokenHash, expiresAt) {
+  const normalized=email.trim().toLowerCase()
+  const user=db.prepare('SELECT id,name,email FROM users WHERE email=?').get(normalized)
+  if(!user) return null
+  db.prepare('DELETE FROM password_reset_tokens WHERE user_id=?').run(user.id)
+  db.prepare('INSERT INTO password_reset_tokens(id,user_id,token_hash,expires_at,created_at) VALUES(?,?,?,?,?)')
+    .run(id('prt'),user.id,tokenHash,expiresAt,now())
+  return user
+}
+
+export function discardPasswordResetToken(tokenHash) {
+  db.prepare('DELETE FROM password_reset_tokens WHERE token_hash=? AND used_at IS NULL').run(tokenHash)
+}
+
+/** Consume a valid token once, update the scrypt password hash, and revoke sessions and reset links. */
+export async function resetPasswordWithToken(tokenHash,password) {
+  const candidate=db.prepare('SELECT id,user_id AS userId FROM password_reset_tokens WHERE token_hash=? AND used_at IS NULL AND expires_at>?').get(tokenHash,Date.now())
+  if(!candidate) throw Object.assign(new Error('This reset link is invalid or has expired. Request a new one.'),{status:400})
+  const passwordHash=await hashPassword(password)
+  const usedAt=Date.now()
+  db.exec('BEGIN IMMEDIATE')
+  try {
+    const consumed=db.prepare('UPDATE password_reset_tokens SET used_at=? WHERE id=? AND used_at IS NULL AND expires_at>?').run(usedAt,candidate.id,usedAt).changes
+    if(consumed!==1) throw Object.assign(new Error('This reset link is invalid or has expired. Request a new one.'),{status:400})
+    db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(passwordHash,candidate.userId)
+    db.prepare('DELETE FROM sessions WHERE user_id=?').run(candidate.userId)
+    db.prepare('DELETE FROM password_reset_tokens WHERE user_id=?').run(candidate.userId)
+    db.exec('COMMIT')
+  } catch(error) {
+    try { db.exec('ROLLBACK') } catch {}
+    throw error
+  }
 }
 
 function createSession(user) {
@@ -321,6 +377,104 @@ export function pickMentor(faculty, domain, department) {
 
 export function getMentor(projectId) {
   return db.prepare('SELECT u.id, u.name FROM project_mentors m JOIN users u ON u.id=m.faculty_id WHERE m.project_id=?').get(projectId) ?? null
+}
+
+// Shared doubt sessions: each participant can record only their own decision.
+const doubtSessionRow = (row) => {
+  const project = JSON.parse(row.projectData)
+  const student = JSON.parse(row.profileData)
+  const status = row.completedAt ? 'completed' : row.studentDecision === 'rejected' || row.facultyDecision === 'rejected' ? 'rejected' : row.studentDecision === 'accepted' && row.facultyDecision === 'accepted' ? 'accepted' : 'pending'
+  return { id: row.id, projectId: row.projectId, studentId: row.studentId, studentName: student.name || row.studentName, projectTitle: project.title, topic: row.topic, requestedAt: row.createdAt, scheduledAt: row.scheduledAt, status, studentDecision: row.studentDecision, facultyDecision: row.facultyDecision, facultyId: row.facultyId, facultyName: row.facultyName, updatedAt: row.updatedAt, requestedScheduledAt: row.requestedScheduledAt ?? undefined, changeRequestStatus: row.changeRequestStatus ?? 'none' }
+}
+const DOUBT_SESSION_QUERY = `SELECT d.id,d.project_id AS projectId,d.faculty_id AS facultyId,d.topic,d.scheduled_at AS scheduledAt,d.student_decision AS studentDecision,d.faculty_decision AS facultyDecision,d.completed_at AS completedAt,d.requested_scheduled_at AS requestedScheduledAt,d.change_request_status AS changeRequestStatus,d.created_at AS createdAt,d.updated_at AS updatedAt,p.student_id AS studentId,p.data AS projectData,s.data AS profileData,u.name AS studentName,fu.name AS facultyName FROM doubt_sessions d JOIN projects p ON p.id=d.project_id JOIN profiles s ON s.id=p.student_id JOIN users u ON u.id=s.user_id JOIN users fu ON fu.id=d.faculty_id`
+export function listDoubtSessions(user) {
+  const where = user.role === 'faculty' ? 'WHERE d.faculty_id=?' : 'WHERE s.user_id=?'
+  return db.prepare(`${DOUBT_SESSION_QUERY} ${where} ORDER BY d.scheduled_at DESC`).all(user.id).map(doubtSessionRow)
+}
+export function createDoubtSession(faculty, projectId, topic, scheduledAt) {
+  const row = db.prepare('SELECT p.id,p.student_id FROM projects p WHERE p.id=?').get(projectId)
+  if (!row) throw Object.assign(new Error('Project not found.'), { status: 404 })
+  if (getMentor(projectId)?.id !== faculty.id) throw Object.assign(new Error('Only the assigned faculty member can schedule a doubt session.'), { status: 403 })
+  const stamp = now(), sessionId = id('doubt')
+  db.prepare("INSERT INTO doubt_sessions(id,project_id,faculty_id,topic,scheduled_at,faculty_decision,created_at,updated_at) VALUES(?,?,?,?,?,'accepted',?,?)").run(sessionId, projectId, faculty.id, topic, scheduledAt, stamp, stamp)
+  const project = JSON.parse(db.prepare('SELECT data FROM projects WHERE id=?').get(projectId).data)
+  addDoubtSessionNotification(sessionId, faculty, 'scheduled', `${faculty.name} scheduled a doubt session for ${project.title}: ${topic}.`, stamp)
+  return listDoubtSessions(faculty).find(item => item.id === sessionId)
+}
+
+function addDoubtSessionNotification(sessionId, actor, event, message, createdAt = now()) {
+  const row = db.prepare('SELECT d.faculty_id AS facultyId,p.student_id AS studentId,s.user_id AS studentUserId FROM doubt_sessions d JOIN projects p ON p.id=d.project_id JOIN profiles s ON s.id=p.student_id WHERE d.id=?').get(sessionId)
+  if (!row) return
+  const recipients = [...new Set([row.facultyId, row.studentUserId])]
+  const insert = db.prepare('INSERT INTO doubt_session_notifications(id,session_id,recipient_id,actor_id,event,message,created_at) VALUES(?,?,?,?,?,?,?)')
+  for (const recipientId of recipients) insert.run(id('dnotice'), sessionId, recipientId, actor.id, event, message, createdAt)
+}
+
+const DOUBT_NOTIFICATION_QUERY = `SELECT n.id,n.session_id AS sessionId,n.actor_id AS actorId,n.event,n.message,n.created_at AS createdAt,n.read_at AS readAt,d.project_id AS projectId,d.scheduled_at AS scheduledAt,d.requested_scheduled_at AS requestedScheduledAt,d.change_request_status AS changeRequestStatus,d.topic,d.student_decision AS studentDecision,d.faculty_decision AS facultyDecision,p.student_id AS studentId,p.data AS projectData,s.data AS profileData,u.name AS actorName FROM doubt_session_notifications n JOIN doubt_sessions d ON d.id=n.session_id JOIN projects p ON p.id=d.project_id JOIN profiles s ON s.id=p.student_id JOIN users u ON u.id=n.actor_id`
+export function listDoubtSessionNotifications(user) {
+  return db.prepare(`${DOUBT_NOTIFICATION_QUERY} WHERE n.recipient_id=? ORDER BY n.created_at DESC`).all(user.id).map(row => ({ id: row.id, recipientId: user.id, actorId: row.actorId, sessionId: row.sessionId, projectId: row.projectId, projectTitle: JSON.parse(row.projectData).title, studentId: row.studentId, studentName: JSON.parse(row.profileData).name, scheduledAt: row.scheduledAt, requestedScheduledAt: row.requestedScheduledAt, changeRequestStatus: row.changeRequestStatus, topic: row.topic, studentDecision: row.studentDecision, facultyDecision: row.facultyDecision, actorName: row.actorName, event: row.event, message: row.message, createdAt: row.createdAt, readAt: row.readAt }))
+}
+export function markDoubtSessionNotificationRead(user, notificationId) {
+  const changed = db.prepare('UPDATE doubt_session_notifications SET read_at=? WHERE id=? AND recipient_id=? AND read_at IS NULL').run(now(), notificationId, user.id).changes
+  return changed > 0 || Boolean(db.prepare('SELECT id FROM doubt_session_notifications WHERE id=? AND recipient_id=?').get(notificationId, user.id))
+}
+export function markAllDoubtSessionNotificationsRead(user) {
+  return db.prepare('UPDATE doubt_session_notifications SET read_at=? WHERE recipient_id=? AND read_at IS NULL').run(now(), user.id).changes
+}
+
+export function requestDoubtSessionTimeChange(user, sessionId, requestedScheduledAt) {
+  if (!Number.isFinite(Date.parse(requestedScheduledAt)) || Date.parse(requestedScheduledAt) <= Date.now()) throw Object.assign(new Error('Choose a new time in the future.'), { status: 422 })
+  const row = db.prepare(`${DOUBT_SESSION_QUERY} WHERE d.id=?`).get(sessionId)
+  if (!row) throw Object.assign(new Error('Doubt session not found.'), { status: 404 })
+  const owner = db.prepare('SELECT user_id FROM profiles WHERE id=?').get(row.studentId)?.user_id
+  if (user.role !== 'student' || owner !== user.id) throw Object.assign(new Error('Only the student assigned to this session can request a time change.'), { status: 403 })
+  if (row.completedAt || row.studentDecision === 'rejected' || row.facultyDecision === 'rejected') throw Object.assign(new Error('This session is no longer available to change.'), { status: 409 })
+  if (row.changeRequestStatus === 'pending') throw Object.assign(new Error('A time change request is already waiting for faculty.'), { status: 409 })
+  db.prepare("UPDATE doubt_sessions SET requested_scheduled_at=?,change_request_status='pending',updated_at=? WHERE id=?").run(requestedScheduledAt, now(), sessionId)
+  const message = `${row.studentName} requested a new time for the doubt session on ${JSON.parse(row.projectData).title}: ${new Date(requestedScheduledAt).toLocaleString()}.`
+  addDoubtSessionNotification(sessionId, user, 'change_requested', message)
+  return listDoubtSessions({ id: row.facultyId, role: 'faculty' }).find(item => item.id === sessionId)
+}
+
+export function respondToDoubtSessionTimeChange(user, sessionId, decision) {
+  const row = db.prepare(`${DOUBT_SESSION_QUERY} WHERE d.id=?`).get(sessionId)
+  if (!row) throw Object.assign(new Error('Doubt session not found.'), { status: 404 })
+  if (user.role !== 'faculty' || user.id !== row.facultyId) throw Object.assign(new Error('Only the assigned faculty member can respond to this time change.'), { status: 403 })
+  if (row.changeRequestStatus !== 'pending' || !row.requestedScheduledAt) throw Object.assign(new Error('There is no pending time change request.'), { status: 409 })
+  const accepted = decision === 'accepted'
+  db.prepare("UPDATE doubt_sessions SET scheduled_at=CASE WHEN ? THEN requested_scheduled_at ELSE scheduled_at END,requested_scheduled_at=NULL,change_request_status='none',updated_at=? WHERE id=?").run(accepted ? 1 : 0, now(), sessionId)
+  const projectTitle = JSON.parse(row.projectData).title
+  const message = accepted
+    ? `${user.name} accepted the requested doubt-session time for ${projectTitle}.`
+    : `${user.name} declined the requested time change for ${projectTitle}; the original slot remains scheduled.`
+  addDoubtSessionNotification(sessionId, user, accepted ? 'change_accepted' : 'change_rejected', message)
+  return listDoubtSessions(user).find(item => item.id === sessionId)
+}
+
+export function decideDoubtSession(user, sessionId, decision) {
+  const row = db.prepare(`${DOUBT_SESSION_QUERY} WHERE d.id=?`).get(sessionId)
+  if (!row) throw Object.assign(new Error('Doubt session not found.'), { status: 404 })
+  const actor = user.role === 'faculty' ? row.facultyId === user.id ? 'faculty' : null : row.studentId && db.prepare('SELECT user_id FROM profiles WHERE id=?').get(row.studentId)?.user_id === user.id ? 'student' : null
+  if (!actor) throw Object.assign(new Error('You cannot respond to this doubt session.'), { status: 403 })
+  const column = actor === 'faculty' ? 'faculty_decision' : 'student_decision'
+  if (row[actor === 'faculty' ? 'facultyDecision' : 'studentDecision'] !== 'pending') throw Object.assign(new Error('Your response has already been recorded.'), { status: 409 })
+  db.prepare(`UPDATE doubt_sessions SET ${column}=?,updated_at=?,requested_scheduled_at=CASE WHEN ?='rejected' THEN NULL ELSE requested_scheduled_at END,change_request_status=CASE WHEN ?='rejected' THEN 'none' ELSE change_request_status END WHERE id=?`).run(decision, now(), decision, decision, sessionId)
+  const actorName = actor === 'faculty' ? row.facultyName : row.studentName
+  const projectTitle = JSON.parse(row.projectData).title
+  addDoubtSessionNotification(sessionId, user, decision, `${actorName} ${decision} the doubt session for ${projectTitle}: ${row.topic}.`)
+  const latest = db.prepare(`${DOUBT_SESSION_QUERY} WHERE d.id=?`).get(sessionId)
+  const owner = actor === 'faculty' ? { id: user.id, role: 'faculty' } : { id: row.facultyId, role: 'faculty' }
+  return listDoubtSessions(owner).find(item => item.id === sessionId) ?? doubtSessionRow(latest)
+}
+export function completeDoubtSession(user, sessionId) {
+  const row = db.prepare(`${DOUBT_SESSION_QUERY} WHERE d.id=?`).get(sessionId)
+  if (!row) throw Object.assign(new Error('Doubt session not found.'), { status: 404 })
+  if (user.role !== 'faculty' || row.facultyId !== user.id) throw Object.assign(new Error('Only the assigned faculty member can complete this session.'), { status: 403 })
+  if (row.studentDecision !== 'accepted' || row.facultyDecision !== 'accepted') throw Object.assign(new Error('Both participants must accept before completing the session.'), { status: 409 })
+  if (row.changeRequestStatus === 'pending') throw Object.assign(new Error('Resolve the pending time change request before completing this session.'), { status: 409 })
+  db.prepare('UPDATE doubt_sessions SET completed_at=?,updated_at=? WHERE id=?').run(now(), now(), sessionId)
+  addDoubtSessionNotification(sessionId, user, 'completed', `${user.name} marked the doubt session for ${JSON.parse(row.projectData).title} as completed: ${row.topic}.`)
+  return listDoubtSessions(user).find(item => item.id === sessionId)
 }
 
 export function setMentor(projectId, facultyId, method = 'manual') {

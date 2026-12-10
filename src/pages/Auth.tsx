@@ -2,7 +2,7 @@ import { useState, type InputHTMLAttributes, type KeyboardEvent, type ReactNode 
 import { useForm, type UseFormRegisterReturn } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
-import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { ArrowLeft, Check, CircleAlert, CircleCheck, Eye, EyeOff, GraduationCap, Info, KeyRound, LoaderCircle, LockKeyhole, Mail, Orbit, Presentation, UserRound, type LucideIcon } from 'lucide-react'
 import { useAuth } from '../auth/AuthContext'
 import { AnimatedBackground } from '../components/AnimatedBackground'
@@ -40,8 +40,8 @@ const registerSchema = z.object({
   .refine(d => d.role !== 'faculty' || d.department.length >= 2, { path: ['department'], message: 'Enter your department, for example Computer Science and Engineering.' })
   .refine(d => d.role !== 'faculty' || (/^\d+$/.test(d.capacity) && Number(d.capacity) >= 1 && Number(d.capacity) <= 60), { path: ['capacity'], message: 'Enter a number from 1 to 60.' })
 
-const forgotSchema = z.object({
-  email: z.email('Enter a valid email address.'),
+const resetRequestSchema = z.object({ email: z.email('Enter a valid email address.') })
+const resetPasswordSchema = z.object({
   password: newPassword,
   confirm: z.string().min(1, 'Please re-enter your new password.'),
 }).refine(d => d.password === d.confirm, { path: ['confirm'], message: "Passwords don't match." })
@@ -159,42 +159,54 @@ export function Register() {
 }
 
 export function ForgotPassword() {
-  const navigate = useNavigate()
   const state = useLocation().state as FromState
-  const { register, handleSubmit, watch, setError, formState: { errors, isSubmitting } } = useForm<z.infer<typeof forgotSchema>>({
-    resolver: zodResolver(forgotSchema), mode: 'onSubmit', reValidateMode: 'onChange', defaultValues: { email: state?.email ?? '', password: '', confirm: '' },
-  })
-  const password = watch('password')
-  const confirm = watch('confirm')
-  const matches = confirm.length > 0 && confirm === password && !errors.confirm
+  const [searchParams] = useSearchParams()
+  const token=searchParams.get('token')
+  return token ? <CompletePasswordReset token={token} state={state} /> : <RequestPasswordReset state={state} />
+}
 
-  const submit = handleSubmit(async ({ email, password }) => {
+function RequestPasswordReset({ state }: { state: FromState }) {
+  const [sent,setSent]=useState(false)
+  const {register,handleSubmit,setError,formState:{errors,isSubmitting}}=useForm<z.infer<typeof resetRequestSchema>>({
+    resolver:zodResolver(resetRequestSchema),mode:'onSubmit',reValidateMode:'onChange',defaultValues:{email:state?.email??''},
+  })
+  const submit=handleSubmit(async({email})=>{
+    try { await auth.requestPasswordReset(email); setSent(true) }
+    catch(error) { setError('root',{message:errorMessage(error)}) }
+  })
+  return <AuthCard icon={LockKeyhole} title="Reset your password" text="Enter your account email and we’ll send a secure reset link if the address is registered." footer={<Link to="/sign-in" state={{from:state?.from}}><ArrowLeft size={14}/> Back to sign in</Link>}>
+    {sent ? <div className="form-success" role="status"><CircleCheck size={16}/> If an account exists for that email, a reset link will arrive shortly. Check your inbox and spam folder.</div> : <form onSubmit={submit} noValidate>
+      {errors.root&&<p className="form-error" role="alert"><CircleAlert size={15}/>{errors.root.message}</p>}
+      <Field label="Email" icon={Mail} error={errors.email?.message} input={register('email')} type="email" placeholder="name@college.edu" autoComplete="email" inputMode="email" autoFocus={!state?.email}/>
+      {isDemoMode&&<p className="auth-note"><Info size={14}/>Email recovery is available with the authenticated backend and SMTP configured.</p>}
+      <SubmitButton busy={isSubmitting} busyLabel="Sending link…">Email me a reset link</SubmitButton>
+    </form>}
+  </AuthCard>
+}
+
+function CompletePasswordReset({ token,state }: { token:string; state:FromState }) {
+  const navigate=useNavigate()
+  const {register,handleSubmit,watch,setError,formState:{errors,isSubmitting}}=useForm<z.infer<typeof resetPasswordSchema>>({
+    resolver:zodResolver(resetPasswordSchema),mode:'onSubmit',reValidateMode:'onChange',defaultValues:{password:'',confirm:''},
+  })
+  const password=watch('password')
+  const confirm=watch('confirm')
+  const matches=confirm.length>0&&confirm===password&&!errors.confirm
+  const submit=handleSubmit(async({password})=>{
     try {
-      await auth.resetPasswordByEmail(email, password)
-      navigate('/sign-in', { replace: true, state: { from: state?.from, email: email.trim(), notice: 'Password updated. Sign in with your new password.' } })
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 404) setError('email', { message: 'No account found with this email. Check the spelling or create an account.' })
-      else setError('root', { message: errorMessage(e) })
-    }
+      await auth.resetPasswordWithToken(token,password)
+      navigate('/sign-in',{replace:true,state:{from:state?.from,notice:'Password updated. Sign in with your new password.'}})
+    } catch(error) { setError('root',{message:errorMessage(error)}) }
   })
-
-  return (
-    <AuthCard
-      icon={LockKeyhole}
-      title="Reset your password"
-      text="Enter the email you signed up with and choose a new password."
-      footer={<Link to="/sign-in" state={{ from: state?.from }}><ArrowLeft size={14} /> Back to sign in</Link>}
-    >
-      <form onSubmit={submit} noValidate>
-        {errors.root && <p className="form-error" role="alert"><CircleAlert size={15} /> {errors.root.message}</p>}
-        <Field label="Email" icon={Mail} error={errors.email?.message} input={register('email')} type="email" placeholder="name@college.edu" autoComplete="email" inputMode="email" autoFocus={!state?.email} />
-        <PasswordField label="New password" error={errors.password?.message} input={register('password')} autoComplete="new-password" describedBy="password-rules" autoFocus={Boolean(state?.email)} />
-        <PasswordStrength password={password} />
-        <PasswordField label="Confirm new password" error={errors.confirm?.message} input={register('confirm')} autoComplete="new-password" success={matches ? 'Passwords match' : undefined} />
-        <SubmitButton busy={isSubmitting} busyLabel="Updating…">Update password</SubmitButton>
-      </form>
-    </AuthCard>
-  )
+  return <AuthCard icon={LockKeyhole} title="Choose a new password" text="This secure reset link can only be used once and expires after 30 minutes." footer={<Link to="/forgot-password" state={{from:state?.from}}><ArrowLeft size={14}/> Request a new reset link</Link>}>
+    <form onSubmit={submit} noValidate>
+      {errors.root&&<p className="form-error" role="alert"><CircleAlert size={15}/>{errors.root.message}</p>}
+      <PasswordField label="New password" error={errors.password?.message} input={register('password')} autoComplete="new-password" describedBy="password-rules" autoFocus/>
+      <PasswordStrength password={password}/>
+      <PasswordField label="Confirm new password" error={errors.confirm?.message} input={register('confirm')} autoComplete="new-password" success={matches?'Passwords match':undefined}/>
+      <SubmitButton busy={isSubmitting} busyLabel="Updating password…">Update password</SubmitButton>
+    </form>
+  </AuthCard>
 }
 
 /** 3-step strength bar plus the rules it is based on (same rules as the schema). */

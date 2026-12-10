@@ -46,9 +46,16 @@ export default function Documentation() {
     if (!project) return () => { cancelled = true }
     setDetailLoading(true)
     const runPromise = project.latestRunId ? api.getPipelineRun(project.latestRunId) : Promise.resolve(null)
-    runPromise
-      .then(value => { if (!cancelled) setRun(value) })
-      .catch(e => { if (!cancelled) setError(errorMessage(e)) })
+    Promise.allSettled([runPromise, api.listReports(project.id)])
+      .then(([runResult, reportsResult]) => {
+        if (cancelled) return
+        if (runResult.status === 'fulfilled') setRun(runResult.value)
+        else setError(errorMessage(runResult.reason))
+        if (reportsResult.status === 'fulfilled') {
+          const latest=[...reportsResult.value].sort((a,b)=>Date.parse(b.createdAt)-Date.parse(a.createdAt))[0] ?? null
+          setGenerated(latest)
+        } else setError(current=>current || errorMessage(reportsResult.reason))
+      })
       .finally(() => { if (!cancelled) setDetailLoading(false) })
     return () => { cancelled = true }
   }, [projectId])

@@ -10,6 +10,7 @@ import { PROFICIENCY_LABELS, SKILL_CATALOG, projectTypeLabel } from '../lib/skil
 import { skillFit, type SkillFitStatus } from '../agents/engine'
 import { IdeaEstimator } from '../components/IdeaEstimator'
 import { ProjectAnalytics } from '../components/ProjectAnalytics'
+import { StudentNotificationBell, StudentSessionLoginPopup, useStudentNotifications } from '../components/StudentNotifications'
 import { AGENTS } from '../agents/registry'
  
 import type { MilestoneStatus, Proficiency, ProjectIdea, RunStatus, StudentProfile } from '../types/models'
@@ -36,7 +37,7 @@ const EXAMPLE_IDEA: { text: string; tip?: string }[] = [
 /** Signed out: a short welcome. Signed in: the student's dashboard. */
 export default function Home({ profile }: { profile: StudentProfile | null }) {
   const { user } = useAuth()
-  return user ? <Dashboard name={user.name} profile={profile} /> : <Welcome />
+  return user ? <Dashboard name={user.name} studentId={user.id} profile={profile} /> : <Welcome />
 }
 
 const STEPS: { icon: LucideIcon; title: string; text: string }[] = [
@@ -188,8 +189,9 @@ const STATUS_TEXT: Record<MilestoneStatus, string> = { planned: 'Not started', '
 /** Meter colour follows severity: on track, needs attention, at risk. */
 const meterTone = (score: number) => score >= 70 ? 'ok' : score >= 45 ? 'warn' : 'risk'
 
-function Dashboard({ name, profile }: { name: string; profile: StudentProfile | null }) {
+function Dashboard({ name, studentId, profile }: { name: string; studentId: string; profile: StudentProfile | null }) {
   const { projects, reload } = useProjectSummaries()
+  const notificationInbox = useStudentNotifications(studentId)
   const [focusId, setFocusId] = useState('')
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null)
 
@@ -218,12 +220,22 @@ function Dashboard({ name, profile }: { name: string; profile: StudentProfile | 
     { label: 'Time fit', value: results.feasibility.timeFeasibility },
     { label: 'Resources', value: results.feasibility.resourceFeasibility },
   ]
+  const hour = new Date().getHours()
+  const greeting = hour < 12 ? 'morning' : hour < 18 ? 'afternoon' : 'evening'
+  const today = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric', year: 'numeric' })
 
   return (
     <>
-      <header className="page-header">
-        <div><h1>Dashboard</h1><p>Welcome back, {name.split(' ')[0]}.{profile && ` ${profile.course} · ${profile.year} · ${profile.weeklyHours} h/week`}</p></div>
+      <header className="student-welcome-card">
+        <div>
+          <p className="faculty-eyebrow">ACADEMIC PROJECT WORKSPACE</p>
+          <h1>Good {greeting}, {name.split(' ')[0]}.</h1>
+          <p>{today} <span aria-hidden="true"> · </span>{loading ? 'Loading project summary…' : `${projects.length} ${projects.length === 1 ? 'project' : 'projects'}`}{profile && ` · ${profile.course} · ${profile.year} · ${profile.weeklyHours} h/week`}</p>
+        </div>
+        <StudentNotificationBell inbox={notificationInbox} />
       </header>
+      <StudentSessionLoginPopup inbox={notificationInbox} />
+      {notificationInbox.doubtError && <p className="form-error" role="status">Doubt-session updates could not fully sync: {notificationInbox.doubtError}</p>}
 
       {!profile && (
         <div className="callout">

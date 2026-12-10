@@ -7,7 +7,7 @@
 import { assessSkills } from '../lib/skills'
 import { runProjectAnalysis } from '../agents/engine'
 import { load, newId, remove, save } from '../lib/storage'
-import type { FacultyMember, FacultyNote, FacultyProfile, FacultyProjectView, GalleryImage, MentorMessage, MentorSummary, MilestoneProgress, MilestoneStatus, NewProjectIdea, PipelineRun, Proficiency, ProjectIdea, ProjectReport, StudentProfile, WorkspaceResult, YouTubeVideo } from '../types/models'
+import type { DoubtSession, DoubtSessionNotification, FacultyInsight, FacultyMember, FacultyNote, FacultyProfile, FacultyProjectView, GalleryImage, MentorMessage, MentorSummary, MilestoneProgress, MilestoneStatus, NewProjectIdea, PipelineRun, Proficiency, ProjectIdea, ProjectReport, StudentProfile, WorkspaceResult, YouTubeVideo } from '../types/models'
 import type { QuizQuestion } from '../lib/questionBank'
 import { completeDemoRun, deleteDemoRuns, getDemoRun, storeDemoRun, triggerDemoRun } from './demoPipeline'
 import { buildLocalMentorReply } from '../lib/mentor'
@@ -32,6 +32,9 @@ const userId = () => {
   if (!id) throw new ApiError('Please sign in to continue.', 401)
   return id
 }
+// In live mode the backend is authoritative. A cached profile may belong to an
+// earlier project copy/database and make student-scoped routes return 404.
+const currentStudentProfile = async () => isDemoMode ? api.getProfile() : api.loadProfile()
 // Local cache keys are per user, so accounts on a shared device never see each other's data.
 const profileKey = (uid: string) => `profile:${uid}`
 const projectsKey = (uid: string) => `projects:${uid}`
@@ -44,7 +47,7 @@ const readNotes = (projectId: string) => load<FacultyNote[]>(notesKey(projectId)
 
 async function triggerBuiltInServerRun(projectId: string): Promise<PipelineRun> {
   const project = await api.getProject(projectId)
-  const profile = api.getProfile() ?? await api.loadProfile()
+  const profile = await currentStudentProfile()
   if (!project || !profile) throw new ApiError('Could not load your project and profile for the built-in analysis.', 404)
   const results = runProjectAnalysis(project, profile)
   const run = await http<PipelineRun>(`/projects/${encodeURIComponent(projectId)}/pipeline-runs/demo`, {
@@ -65,6 +68,22 @@ const requireFaculty = () => {
 // ── Demo faculty mentors: same rules as the server, kept in this browser. ──
 type Assignment = { facultyId: string; method: 'auto' | 'manual'; assignedAt: string }
 const ASSIGNMENTS_KEY = 'mentor-assignments'
+const DEMO_DOUBT_SESSIONS = 'shared-doubt-sessions'
+const DEMO_DOUBT_NOTIFICATIONS = 'shared-doubt-session-notifications'
+function saveDemoDoubtNotifications(session: DoubtSession, actorName: string, event: DoubtSessionNotification['event'], message: string) {
+  const studentAccount = demoStudentAccounts().find(account => readProjects(account.id).some(project => project.id === session.projectId))
+  const recipients = [...new Set([session.facultyId, studentAccount?.id].filter((id): id is string => Boolean(id)))]
+  const stamp = new Date().toISOString()
+  const actorId = getSession()?.user.id
+  const notices: DoubtSessionNotification[] = recipients.map(recipientId => ({
+    id: newId('dnotice'), recipientId, actorId, sessionId: session.id, projectId: session.projectId, projectTitle: session.projectTitle,
+    studentId: session.studentId, studentName: session.studentName, scheduledAt: session.scheduledAt ?? stamp,
+    requestedScheduledAt: session.requestedScheduledAt, changeRequestStatus: session.changeRequestStatus ?? 'none',
+    topic: session.topic, studentDecision: session.studentDecision, facultyDecision: session.facultyDecision,
+    actorName, event, message, createdAt: stamp, readAt: null,
+  }))
+  save(DEMO_DOUBT_NOTIFICATIONS, [...notices, ...load<DoubtSessionNotification[]>(DEMO_DOUBT_NOTIFICATIONS, [])])
+}
 
 function demoMembers(assignments: Record<string, Assignment>): FacultyMember[] {
   const counts = new Map<string, number>()
@@ -125,11 +144,175 @@ function demoFacultyProjects(withDetail: boolean): FacultyProjectView[] {
 export const api = {
   // ── Faculty monitoring (read-only) ──
 
+  async listDoubtSessions(): Promise<DoubtSession[]> {
+    const session = getSession()
+    if (!session) throw new ApiError('Please sign in to continue.', 401)
+    if (!isDemoMode) {
+      if (session.user.role === 'faculty') return http<DoubtSession[]>('/faculty/doubt-sessions')
+      const profile = await currentStudentProfile()
+      if (!profile) throw new ApiError('Create your student profile before viewing doubt sessions.', 404)
+      return http<DoubtSession[]>(`/students/${profile.id}/doubt-sessions`)
+    }
+    const stored = load<DoubtSession[]>(DEMO_DOUBT_SESSIONS, [])
+    const all = stored.map(item => item.facultyDecision === 'pending' ? { ...item, facultyDecision: 'accepted' as const, status: item.studentDecision === 'accepted' ? 'accepted' as const : item.studentDecision === 'rejected' ? 'rejected' as const : item.status === 'completed' ? 'completed' as const : 'pending' as const } : item)
+    if (all.some((item, index) => item !== stored[index])) save(DEMO_DOUBT_SESSIONS, all)
+    if (session.user.role === 'faculty') return all.filter(item => item.facultyId === session.user.id)
+    const profile = api.getProfile()
+    return all.filter(item => item.studentId === profile?.id)
+  },
+
+  async listDoubtSessionNotifications(): Promise<DoubtSessionNotification[]> {
+    const session = getSession()
+    if (!session) throw new ApiError('Please sign in to continue.', 401)
+    if (!isDemoMode) {
+      if (session.user.role === 'faculty') return http<DoubtSessionNotification[]>('/faculty/doubt-notifications')
+      const profile = await currentStudentProfile()
+      if (!profile) throw new ApiError('Create your student profile before viewing notifications.', 404)
+      return http<DoubtSessionNotification[]>(`/students/${profile.id}/doubt-notifications`)
+    }
+    return load<DoubtSessionNotification[]>(DEMO_DOUBT_NOTIFICATIONS, []).filter(item => item.recipientId === session.user.id)
+  },
+
+  async markDoubtSessionNotificationRead(id: string): Promise<void> {
+    const session = getSession()
+    if (!session) throw new ApiError('Please sign in to continue.', 401)
+    if (!isDemoMode) {
+      if (session.user.role === 'faculty') return http<void>(`/faculty/doubt-notifications/${encodeURIComponent(id)}/read`, { method: 'PUT' })
+      const profile = await currentStudentProfile()
+      if (!profile) throw new ApiError('Create your student profile before viewing notifications.', 404)
+      return http<void>(`/students/${profile.id}/doubt-notifications/${encodeURIComponent(id)}/read`, { method: 'PUT' })
+    }
+    const items = load<DoubtSessionNotification[]>(DEMO_DOUBT_NOTIFICATIONS, [])
+    save(DEMO_DOUBT_NOTIFICATIONS, items.map(item => item.id === id && item.recipientId === session.user.id ? { ...item, readAt: new Date().toISOString() } : item))
+    notifyDataChanged()
+  },
+
+  async markAllDoubtSessionNotificationsRead(): Promise<void> {
+    const session = getSession()
+    if (!session) throw new ApiError('Please sign in to continue.', 401)
+    if (!isDemoMode) {
+      if (session.user.role === 'faculty') return http<void>('/faculty/doubt-notifications/read-all', { method: 'POST' })
+      const profile = await currentStudentProfile()
+      if (!profile) throw new ApiError('Create your student profile before viewing notifications.', 404)
+      return http<void>(`/students/${profile.id}/doubt-notifications/read-all`, { method: 'POST' })
+    }
+    const now = new Date().toISOString()
+    const items = load<DoubtSessionNotification[]>(DEMO_DOUBT_NOTIFICATIONS, [])
+    save(DEMO_DOUBT_NOTIFICATIONS, items.map(item => item.recipientId === session.user.id ? { ...item, readAt: item.readAt ?? now } : item))
+    notifyDataChanged()
+  },
+
+  async createDoubtSession(projectId: string, topic: string, scheduledAt: string): Promise<DoubtSession> {
+    const faculty = requireFaculty()
+    if (!isDemoMode) return http<DoubtSession>('/faculty/doubt-sessions', { method: 'POST', body: JSON.stringify({ projectId, topic, scheduledAt }) })
+    const row = demoFacultyProjects(false).find(item => item.project.id === projectId && item.mentor?.id === faculty.id)
+    if (!row) throw new ApiError('Project not found for this faculty account.', 404)
+    const stamp = new Date().toISOString()
+    const item: DoubtSession = { id: newId('doubt'), projectId, studentId: row.student.id, studentName: row.student.name, projectTitle: row.project.title, topic, scheduledAt, requestedAt: stamp, status: 'pending', studentDecision: 'pending', facultyDecision: 'accepted', facultyId: faculty.id, facultyName: faculty.name, updatedAt: stamp, changeRequestStatus: 'none' }
+    save(DEMO_DOUBT_SESSIONS, [item, ...load<DoubtSession[]>(DEMO_DOUBT_SESSIONS, [])])
+    saveDemoDoubtNotifications(item, faculty.name, 'scheduled', `${faculty.name} scheduled a doubt session for ${row.project.title}: ${topic}.`)
+    notifyDataChanged()
+    return item
+  },
+
+  async decideDoubtSession(id: string, decision: 'accepted' | 'rejected'): Promise<DoubtSession> {
+    const session = getSession()
+    if (!session) throw new ApiError('Please sign in to continue.', 401)
+    if (!isDemoMode) {
+      if (session.user.role === 'faculty') return http<DoubtSession>(`/faculty/doubt-sessions/${encodeURIComponent(id)}/decision`, { method: 'PUT', body: JSON.stringify({ decision }) })
+      const profile = await currentStudentProfile()
+      if (!profile) throw new ApiError('Create your student profile before responding to doubt sessions.', 404)
+      return http<DoubtSession>(`/students/${profile.id}/doubt-sessions/${encodeURIComponent(id)}/decision`, { method: 'PUT', body: JSON.stringify({ decision }) })
+    }
+    const all = load<DoubtSession[]>(DEMO_DOUBT_SESSIONS, [])
+    const current = all.find(item => item.id === id)
+    if (!current) throw new ApiError('Doubt session not found.', 404)
+    const studentSide = session.user.role === 'student' && current.studentId === api.getProfile()?.id
+    const facultySide = session.user.role === 'faculty' && current.facultyId === session.user.id
+    if (!studentSide && !facultySide) throw new ApiError('You cannot respond to this doubt session.', 403)
+    const field = studentSide ? 'studentDecision' : 'facultyDecision'
+    if (current[field] !== 'pending') throw new ApiError('Your response has already been recorded.', 409)
+    const updated = { ...current, [field]: decision, updatedAt: new Date().toISOString(), ...(decision === 'rejected' ? { requestedScheduledAt: undefined, changeRequestStatus: 'none' as const } : {}) }
+    updated.status = updated.studentDecision === 'rejected' || updated.facultyDecision === 'rejected' ? 'rejected' : updated.studentDecision === 'accepted' && updated.facultyDecision === 'accepted' ? 'accepted' : 'pending'
+    save(DEMO_DOUBT_SESSIONS, all.map(item => item.id === id ? updated : item))
+    saveDemoDoubtNotifications(updated, session.user.name, decision, `${session.user.name} ${decision} the doubt session for ${updated.projectTitle}: ${updated.topic}.`)
+    notifyDataChanged()
+    return updated
+  },
+
+  async completeDoubtSession(id: string): Promise<DoubtSession> {
+    const faculty = requireFaculty()
+    if (!isDemoMode) return http<DoubtSession>(`/faculty/doubt-sessions/${encodeURIComponent(id)}/complete`, { method: 'POST' })
+    const all = load<DoubtSession[]>(DEMO_DOUBT_SESSIONS, [])
+    const current = all.find(item => item.id === id)
+    if (!current || current.facultyId !== faculty.id) throw new ApiError('Doubt session not found.', 404)
+    if (current.studentDecision !== 'accepted' || current.facultyDecision !== 'accepted') throw new ApiError('Both participants must accept before completing the session.', 409)
+    if (current.changeRequestStatus === 'pending') throw new ApiError('Resolve the pending time change request before completing this session.', 409)
+    const updated = { ...current, status: 'completed' as const, updatedAt: new Date().toISOString() }
+    save(DEMO_DOUBT_SESSIONS, all.map(item => item.id === id ? updated : item))
+    saveDemoDoubtNotifications(updated, faculty.name, 'completed', `${faculty.name} marked the doubt session for ${updated.projectTitle} as completed: ${updated.topic}.`)
+    notifyDataChanged()
+    return updated
+  },
+
+  async requestDoubtSessionTimeChange(id: string, requestedScheduledAt: string): Promise<DoubtSession> {
+    const session = getSession()
+    if (!session || session.user.role !== 'student') throw new ApiError('Only a signed-in student can request a new time.', 403)
+    if (!isDemoMode) {
+      const profile = await currentStudentProfile()
+      if (!profile) throw new ApiError('Create your student profile before requesting a time change.', 404)
+      return http<DoubtSession>(`/students/${profile.id}/doubt-sessions/${encodeURIComponent(id)}/change-request`, { method: 'POST', body: JSON.stringify({ requestedScheduledAt }) })
+    }
+    const all = load<DoubtSession[]>(DEMO_DOUBT_SESSIONS, [])
+    const current = all.find(item => item.id === id)
+    if (!current || current.studentId !== api.getProfile()?.id) throw new ApiError('Doubt session not found.', 404)
+    if (current.status === 'completed' || current.status === 'rejected') throw new ApiError('This session is no longer available to change.', 409)
+    if (current.changeRequestStatus === 'pending') throw new ApiError('A time change request is already waiting for faculty.', 409)
+    const updated = { ...current, requestedScheduledAt, changeRequestStatus: 'pending' as const, updatedAt: new Date().toISOString() }
+    save(DEMO_DOUBT_SESSIONS, all.map(item => item.id === id ? updated : item))
+    saveDemoDoubtNotifications(updated, session.user.name, 'change_requested', `${session.user.name} requested a new time for the doubt session on ${updated.projectTitle}: ${new Date(requestedScheduledAt).toLocaleString()}.`)
+    notifyDataChanged()
+    return updated
+  },
+
+  async respondToDoubtSessionTimeChange(id: string, decision: 'accepted' | 'rejected'): Promise<DoubtSession> {
+    const faculty = requireFaculty()
+    if (!isDemoMode) return http<DoubtSession>(`/faculty/doubt-sessions/${encodeURIComponent(id)}/change-request`, { method: 'PUT', body: JSON.stringify({ decision }) })
+    const all = load<DoubtSession[]>(DEMO_DOUBT_SESSIONS, [])
+    const current = all.find(item => item.id === id)
+    if (!current || current.facultyId !== faculty.id) throw new ApiError('Doubt session not found.', 404)
+    if (current.changeRequestStatus !== 'pending' || !current.requestedScheduledAt) throw new ApiError('There is no pending time change request.', 409)
+    const updated: DoubtSession = { ...current, scheduledAt: decision === 'accepted' ? current.requestedScheduledAt : current.scheduledAt, requestedScheduledAt: undefined, changeRequestStatus: 'none', updatedAt: new Date().toISOString() }
+    save(DEMO_DOUBT_SESSIONS, all.map(item => item.id === id ? updated : item))
+    saveDemoDoubtNotifications(updated, faculty.name, decision === 'accepted' ? 'change_accepted' : 'change_rejected', decision === 'accepted' ? `${faculty.name} accepted the requested time for ${updated.projectTitle}.` : `${faculty.name} declined the requested time change for ${updated.projectTitle}; the original slot remains scheduled.`)
+    notifyDataChanged()
+    return updated
+  },
+
   /** Every student project with its blueprint, progress and latest activity. Faculty only. */
   async listFacultyProjects(): Promise<FacultyProjectView[]> {
     requireFaculty()
     if (isDemoMode) return demoFacultyProjects(false)
     return http<FacultyProjectView[]>('/faculty/projects')
+  },
+
+  async askFacultyInsight(question: string, projects: {
+    id: string
+    health: {
+      score: number
+      status: 'on-track' | 'needs-attention' | 'at-risk'
+      currentWeek: number
+      overdueWeeks: number
+      daysSinceActivity: number | null
+      reasons: string[]
+      milestonePercent: number
+      milestonesDone: number
+      milestonesTotal: number
+    }
+  }[]): Promise<FacultyInsight> {
+    requireFaculty()
+    if (isDemoMode) throw new ApiError('Live AI insights need the authenticated backend and an LLM_API_KEY.')
+    return http<FacultyInsight>('/faculty/insights', { method: 'POST', body: JSON.stringify({ question, projects }) })
   },
 
   async getFacultyProject(projectId: string): Promise<FacultyProjectView | null> {
@@ -383,7 +566,7 @@ export const api = {
 
   async listProjects(): Promise<ProjectIdea[]> {
     const uid = userId()
-    const profile = api.getProfile() ?? await api.loadProfile()
+    const profile = await currentStudentProfile()
     if (isDemoMode || !profile) return readProjects(uid)
     return http<ProjectIdea[]>(`/students/${profile.id}/projects`)
   },
@@ -491,7 +674,7 @@ export const api = {
       try {
         return await http<PipelineRun>(`/projects/${projectId}/pipeline-runs`, { method: 'POST' })
       } catch (error) {
-        if (!(error instanceof ApiError) || error.status !== 503 || !/LLM_API_KEY|OpenAI API key/i.test(error.message)) throw error
+        if (!(error instanceof ApiError) || error.status !== 503 || !/LLM_API_KEY/i.test(error.message)) throw error
         return triggerBuiltInServerRun(projectId)
       }
     }
@@ -504,6 +687,11 @@ export const api = {
     cacheProject(uid, { ...project, latestRunId: run.id })
     void completeDemoRun(project, profile, run.id)
     return run
+  },
+
+  async triggerDemoPipeline(projectId: string): Promise<PipelineRun> {
+    if (isDemoMode) throw new ApiError('The server-backed demo engine is unavailable in browser-only mode.')
+    return triggerBuiltInServerRun(projectId)
   },
 
   async getPipelineRun(runId: string): Promise<PipelineRun | null> {

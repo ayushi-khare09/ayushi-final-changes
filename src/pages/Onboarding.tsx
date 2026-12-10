@@ -32,7 +32,7 @@ type ProfileForm = z.infer<typeof profileSchema>
 type Step = 'about' | 'context' | 'skills' | 'quiz' | 'result' | 'edit'
 type TextField = 'name' | 'rollNumber' | 'college' | 'degree' | 'branch' | 'year' | 'weeklyHours'
 
-const YEARS = ['1st year', '2nd year', '3rd year', '4th year', '5th year', 'Postgraduate']
+const YEARS = ['1st year', '2nd year', '3rd year', '4th year', 'Postgraduate',]
 const PURPOSE_ICONS: Record<ProjectPurpose, LucideIcon> = { mini: BookOpen, major: GraduationCap, internship: Briefcase, hackathon: Trophy, learning: Rocket }
 const SETUP_STEPS: Step[] = ['about', 'context', 'skills', 'quiz']
 const HOUR_PRESETS = [4, 6, 8, 10, 15]

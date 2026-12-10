@@ -24,8 +24,12 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError('Your session has expired. Please sign in again.', 401)
   }
   if (!response.ok) {
-    const body = await response.json().catch(() => null) as { message?: string } | null
-    throw new ApiError(body?.message ?? `Request failed (${response.status})`, response.status)
+    const body = await response.json().catch(() => null) as { message?: string; error?: string } | null
+    const serverMessage = body?.message ?? body?.error
+    if (response.status === 404 && /endpoint not found/i.test(serverMessage ?? '')) {
+      throw new ApiError('The backend server is missing this route. Stop the old server and restart it from the updated Stratum project folder, then reload this page.', 404)
+    }
+    throw new ApiError(serverMessage ?? `Request failed (${response.status})`, response.status)
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>

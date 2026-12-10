@@ -89,24 +89,16 @@ export const auth = {
     return toUser(account)
   },
 
-  /**
-   * Forgot password: sets a new password for the account with this email.
-   * NOTE: by design choice there is no check that the person owns the email (no emailed link
-   * or code), so anyone who knows a student's email can change their password. Acceptable for
-   * the classroom demo only; see docs/ARCHITECTURE.md §4 before using this for real accounts.
-   */
-  async resetPasswordByEmail(rawEmail: string, password: string): Promise<void> {
-    const email = normaliseEmail(rawEmail)
-    if (!isDemoMode) {
-      await http<void>('/auth/reset-password', { method: 'POST', body: JSON.stringify({ email, password }) })
-      return
-    }
-    const accounts = readAccounts()
-    const account = accounts.find(a => a.email === email)
-    if (!account) throw new ApiError('No account found with this email.', 404)
-    const salt = newId('salt')
-    const passwordHash = await hashPassword(password, salt)
-    save(ACCOUNTS_KEY, accounts.map(a => a.id === account.id ? { ...a, salt, passwordHash } : a))
+  /** Ask the authenticated backend to email a one-time reset link. */
+  async requestPasswordReset(rawEmail: string): Promise<{ message: string }> {
+    if (isDemoMode) throw new ApiError('Email password recovery needs the authenticated backend and SMTP settings. Demo accounts are stored only in this browser.',503)
+    return http<{message:string}>('/auth/forgot-password',{method:'POST',body:JSON.stringify({email:normaliseEmail(rawEmail)})})
+  },
+
+  /** Complete password recovery using the token from the email link. */
+  async resetPasswordWithToken(token: string,password: string): Promise<{ message: string }> {
+    if (isDemoMode) throw new ApiError('Email password recovery is unavailable in demo mode.',503)
+    return http<{message:string}>('/auth/reset-password',{method:'POST',body:JSON.stringify({token,password})})
   },
 
   /** Keeps the signed-in account's name in step with the profile (the email never changes after sign-up). */

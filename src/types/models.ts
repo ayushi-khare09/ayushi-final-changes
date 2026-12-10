@@ -344,9 +344,16 @@ export interface FacultyProjectView {
   notes?: FacultyNote[]
 }
 
+export interface FacultyInsight {
+  answer: string
+  evidence: { projectId: string; fact: string }[]
+  recommendations: string[]
+  caveats: string[]
+}
+
 // ── Faculty workspace additions ──
 
-export type FacultyRequestCategory = 'message' | 'doubt' | 'review' | 'approval' | 'update'
+export type FacultyRequestCategory = 'message' | 'doubt' | 'review' | 'approval' | 'update' | 'submission'
 export type FacultyRequestPriority = 'high' | 'medium' | 'low'
 
 export interface FacultyRequest {
@@ -375,7 +382,36 @@ export interface DoubtSession {
   requestedAt: ISODate
   scheduledAt?: ISODate
   status: DoubtSessionStatus
+  studentDecision: 'pending' | 'accepted' | 'rejected'
+  facultyDecision: 'pending' | 'accepted' | 'rejected'
+  facultyId: string
+  facultyName: string
+  updatedAt: ISODate
+  requestedScheduledAt?: ISODate
+  changeRequestStatus?: 'none' | 'pending'
   notes?: string
+}
+
+export interface DoubtSessionNotification {
+  id: string
+  recipientId: string
+  actorId?: string
+  sessionId: string
+  projectId: string
+  projectTitle: string
+  studentId: string
+  studentName: string
+  scheduledAt: ISODate
+  requestedScheduledAt?: ISODate
+  changeRequestStatus?: 'none' | 'pending'
+  topic: string
+  studentDecision: 'pending' | 'accepted' | 'rejected'
+  facultyDecision: 'pending' | 'accepted' | 'rejected'
+  actorName: string
+  event: 'scheduled' | 'accepted' | 'rejected' | 'completed' | 'change_requested' | 'change_accepted' | 'change_rejected'
+  message: string
+  createdAt: ISODate
+  readAt: ISODate | null
 }
 
 export type ReviewDecision = 'pending' | 'approved' | 'rejected' | 'changes-requested'
