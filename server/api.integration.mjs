@@ -2,19 +2,36 @@ import test, { after, before } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
-import { DatabaseSync } from 'node:sqlite'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import pg from 'pg'
 import { searchUnsplashImages, searchYouTubeVideos } from './integrations.mjs'
 
-let mock, apiProcess, apiUrl, folder, providerCalls=0, providerDelayMs=0, providerMode='invalid', systemPrompts=[], retryMessages=[], feasibilityCalls=0, providerContexts=[]
-const FACULTY_CODE='faculty-test-code'
+if (!process.env.DATABASE_URL) { try { process.loadEnvFile(new URL('../.env', import.meta.url)) } catch {} }
+assert.ok(process.env.DATABASE_URL, 'DATABASE_URL must be set (see .env) so the API tests can run against an isolated PostgreSQL schema')
+
+let mock, apiProcess, apiUrl, testPool, adminPool, createdSchemas = [], providerCalls = 0, providerDelayMs = 0, providerMode = 'invalid', systemPrompts = [], retryMessages = [], feasibilityCalls = 0, providerContexts = []
+const FACULTY_CODE = 'faculty-test-code'
+// Each spawned server gets its own throwaway schema in the same Neon database:
+// its tables are created on startup and the schema is dropped afterwards.
+const directDatabaseUrl = () => { const url = new URL(process.env.DATABASE_URL); url.hostname = url.hostname.replace('-pooler', ''); url.searchParams.delete('options'); return url.toString() }
+const schemaDatabaseUrl = (schema) => { const url = new URL(directDatabaseUrl()); url.searchParams.set('options', `-c search_path=${schema}`); return url.toString() }
+const pgSsl = (connectionString) => ['localhost', '127.0.0.1', '::1'].includes(new URL(connectionString).hostname) ? undefined : { rejectUnauthorized: false }
+async function createTestSchema(prefix = 'stratum_test') {
+  if (!adminPool) adminPool = new pg.Pool({ connectionString: directDatabaseUrl(), ssl: pgSsl(directDatabaseUrl()) })
+  const schema = `${prefix}_${Math.random().toString(36).slice(2, 10)}`
+  await adminPool.query(`CREATE SCHEMA "${schema}"`)
+  createdSchemas.push(schema)
+  return schema
+}
+async function dropTestSchema(schema) {
+  if (adminPool) await adminPool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`)
+  createdSchemas = createdSchemas.filter(item => item !== schema)
+}
 const request=async(path,{token,method='GET',body}={})=>fetch(`${apiUrl}${path}`,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`}:{})},body:body?JSON.stringify(body):undefined})
 const unusedPort=()=>new Promise(resolve=>{const server=createServer();server.listen(0,'127.0.0.1',()=>{const port=server.address().port;server.close(()=>resolve(port))})})
 
 before(async()=>{
-  folder=await mkdtemp(join(tmpdir(),'projectmentor-api-'))
+  const testSchema = await createTestSchema()
+  testPool = new pg.Pool({ connectionString: schemaDatabaseUrl(testSchema), ssl: pgSsl(schemaDatabaseUrl(testSchema)) })
   mock=createServer(async(req,res)=>{
     providerCalls+=1
     const chunks=[]
@@ -56,9 +73,9 @@ before(async()=>{
   await new Promise(resolve=>mock.listen(0,'127.0.0.1',resolve))
   const providerPort=mock.address().port
   const port=await unusedPort();apiUrl=`http://127.0.0.1:${port}`
-  apiProcess=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'integration-test-only-secret',LLM_API_KEY:'mock-key',LLM_BASE_URL:`http://127.0.0.1:${providerPort}/v1`,DB_PATH:join(folder,'test.sqlite'),FACULTY_ACCESS_CODE:FACULTY_CODE}})
+  apiProcess=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'integration-test-only-secret',LLM_API_KEY:'mock-key',LLM_BASE_URL:`http://127.0.0.1:${providerPort}/v1`,DATABASE_URL:schemaDatabaseUrl(testSchema),FACULTY_ACCESS_CODE:FACULTY_CODE}})
   let ready=false
-  for(let i=0;i<80;i++) { try {const response=await fetch(`${apiUrl}/health`);if(response.ok){ready=true;break}}catch{} await new Promise(resolve=>setTimeout(resolve,100)) }
+  for(let i=0;i<200;i++) { try {const response=await fetch(`${apiUrl}/health`);if(response.ok){ready=true;break}}catch{} await new Promise(resolve=>setTimeout(resolve,100)) }
   assert.equal(ready,true,'API server should start')
 })
 
@@ -91,7 +108,9 @@ async function waitForRun(runId,token) {
 after(async()=>{
   if(apiProcess&&apiProcess.exitCode===null) await new Promise(resolve=>{apiProcess.once('exit',resolve);apiProcess.kill()})
   if(mock) await new Promise(resolve=>mock.close(resolve))
-  if(folder) await rm(folder,{recursive:true,force:true})
+  if(testPool) await testPool.end().catch(()=>{})
+  for (const schema of [...createdSchemas]) await dropTestSchema(schema).catch(()=>{})
+  if(adminPool) await adminPool.end().catch(()=>{})
 })
 
 async function createStudentProject(email,title='Milestone 3 project',domain='web',branch='Computer Science and Engineering') {
@@ -108,7 +127,7 @@ async function createStudentProject(email,title='Milestone 3 project',domain='we
   return {student,profile,project}
 }
 
-function seedCompletedRun(project) {
+async function seedCompletedRun(project) {
   const createdAt=new Date().toISOString()
   const milestones=Array.from({length:project.durationWeeks},(_,index)=>({
     week:index+1,title:`Week ${index+1} work`,tasks:['Build and test a focused increment.'],dependencies:[],estimatedHours:4,deliverables:['Working increment'],status:'planned',requiredSkills:['JavaScript'],testingCheckpoint:'Verify the main user flow.',riskMitigation:'Keep the MVP focused.',
@@ -120,14 +139,12 @@ function seedCompletedRun(project) {
     risk:{risks:[{title:'Scope creep',severity:'medium',mitigation:'Keep the MVP focused.'}]},
   }
   const run={id:`run_seed_${project.id}`,projectId:project.id,status:'completed',analysisMode:'live',steps:['feasibility','scope_tech','planner','risk'].map(agentId=>({agentId,status:'completed',summary:'Complete.'})),createdAt,finishedAt:createdAt,results}
-  const db=new DatabaseSync(join(folder,'test.sqlite'))
-  const row=db.prepare('SELECT data FROM projects WHERE id=?').get(project.id)
+  const row=(await testPool.query('SELECT data FROM projects WHERE id=$1',[project.id])).rows[0]
   const storedProject=JSON.parse(row.data)
   storedProject.latestRunId=run.id
-  db.prepare('UPDATE projects SET data=? WHERE id=?').run(JSON.stringify(storedProject),project.id)
-  db.prepare('INSERT INTO runs(id,project_id,status,data,cancel_requested,created_at) VALUES(?,?,?,?,?,?)')
-    .run(run.id,project.id,run.status,JSON.stringify(run),0,createdAt)
-  db.close()
+  await testPool.query('UPDATE projects SET data=$1 WHERE id=$2',[JSON.stringify(storedProject),project.id])
+  await testPool.query('INSERT INTO runs(id,project_id,status,data,cancel_requested,created_at) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT(id) DO UPDATE SET status=EXCLUDED.status,data=EXCLUDED.data',
+    [run.id,project.id,run.status,JSON.stringify(run),0,createdAt])
   return run
 }
 
@@ -290,7 +307,7 @@ test('faculty AI insights answer a free-form question with grounded evidence',as
 
 test('milestone progress triggers a planner adjustment and updates the latest blueprint',async()=>{
   const {student,project}=await createStudentProject('planner-adjustment@example.test','Planner adjustment project')
-  seedCompletedRun(project)
+  await seedCompletedRun(project)
   providerMode='planner'
   try {
     const update=await request(`/projects/${project.id}/milestones/1`,{method:'PUT',token:student.token,body:{status:'in-progress'}})
@@ -315,7 +332,7 @@ test('milestone progress triggers a planner adjustment and updates the latest bl
 
 test('methodology and progress reports contain the project blueprint and saved progress',async()=>{
   const {student,project}=await createStudentProject('reports-milestone3@example.test','Reports milestone project')
-  seedCompletedRun(project)
+  await seedCompletedRun(project)
   const methodology=await request(`/projects/${project.id}/reports`,{method:'POST',token:student.token,body:{kind:'methodology'}})
   assert.equal(methodology.status,201)
   const methodologyReport=await methodology.json()
@@ -323,10 +340,8 @@ test('methodology and progress reports contain the project blueprint and saved p
   assert.match(methodologyReport.content,/Development phases/)
   assert.doesNotMatch(methodologyReport.content,/Mock report content/)
 
-  const db=new DatabaseSync(join(folder,'test.sqlite'))
-  db.prepare('INSERT INTO milestone_progress(project_id,week,status,updated_at) VALUES(?,?,?,?)')
-    .run(project.id,1,'done',new Date().toISOString())
-  db.close()
+  await testPool.query('INSERT INTO milestone_progress(project_id,week,status,updated_at) VALUES($1,$2,$3,$4)',
+    [project.id,1,'done',new Date().toISOString()])
   const progress=await request(`/projects/${project.id}/reports`,{method:'POST',token:student.token,body:{kind:'progress'}})
   assert.equal(progress.status,201)
   const progressReport=await progress.json()
@@ -743,14 +758,14 @@ test('domain authorization limits faculty visibility and sessions, and profile u
 })
 
 test('a backend without an LLM key supports labelled built-in analysis, workspace and mentor replies',async()=>{
-  const fallbackFolder=await mkdtemp(join(tmpdir(),'projectmentor-no-llm-'))
+  const fallbackSchema=await createTestSchema('stratum_fallback')
   const port=await unusedPort()
   const base=`http://127.0.0.1:${port}`
-  const child=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'fallback-test-only-secret',LLM_API_KEY:'',DB_PATH:join(fallbackFolder,'fallback.sqlite')}})
+  const child=spawn(process.execPath,['server/index.mjs'],{cwd:process.cwd(),env:{...process.env,PORT:String(port),FRONTEND_ORIGIN:'http://localhost:5173',JWT_SECRET:'fallback-test-only-secret',LLM_API_KEY:'',DATABASE_URL:schemaDatabaseUrl(fallbackSchema)}})
   const call=(path,{token,method='GET',body}={})=>fetch(`${base}${path}`,{method,headers:{...(body?{'Content-Type':'application/json'}:{}),...(token?{Authorization:`Bearer ${token}`}:{})},body:body?JSON.stringify(body):undefined})
   try {
     let ready=false
-    for(let i=0;i<80;i++){try{const response=await fetch(`${base}/health`);if(response.ok){ready=true;break}}catch{}await new Promise(resolve=>setTimeout(resolve,100))}
+    for(let i=0;i<200;i++){try{const response=await fetch(`${base}/health`);if(response.ok){ready=true;break}}catch{}await new Promise(resolve=>setTimeout(resolve,100))}
     assert.equal(ready,true,'backend without an LLM key should still start')
     assert.equal((await (await call('/health')).json()).providerConfigured,false)
     const student=await (await call('/auth/register',{method:'POST',body:{name:'Fallback Student',email:'fallback@example.test',password:'SecurePass123'}})).json()
@@ -779,6 +794,6 @@ test('a backend without an LLM key supports labelled built-in analysis, workspac
     assert.match((await mentor.json()).mentorReply.text,/Built-in mentor \(live AI not configured\)/)
   } finally {
     if(child.exitCode===null){child.kill();await new Promise(resolve=>child.once('exit',resolve))}
-    await rm(fallbackFolder,{recursive:true,force:true})
+    await dropTestSchema(fallbackSchema).catch(()=>{})
   }
 })

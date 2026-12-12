@@ -21,7 +21,7 @@ const { authenticate, createProject, databasePath, deleteProject, getMilestonePr
 const DOMAINS = ['ai_ml','web','mobile','iot','data','other']
 const facultyProfileSchema = z.object({ name: z.string().trim().min(2).max(50).optional(), specializations: z.array(z.enum(DOMAINS)).min(1).max(3).transform(list => [...new Set(list)]), capacity: z.number().int().min(1).max(60).default(15), department: z.string().trim().min(2, 'Enter your department.').max(80) })
 // Projects created before mentors existed (or while there was no faculty) get one now.
-assignUnassigned()
+await assignUnassigned()
 const { buildProjectReport } = await import('./report.mjs')
 const { searchUnsplashImages, searchYouTubeVideos } = await import('./integrations.mjs')
 
@@ -451,18 +451,18 @@ async function callAgent({ id, name, schema, prompt, context, signal, temperatur
   throw Object.assign(new Error(`${name} failed${retryMessage}${lastError?.message ? `: ${lastError.message}` : ' with an invalid response.'}`), {status:502,agentId:id})
 }
 
-function setStep(run, id, status, extra={}) {
+async function setStep(run, id, status, extra={}) {
   const timestamp = new Date().toISOString()
   run.steps = run.steps.map(step => step.agentId===id ? {...step,status,...(status==='running'?{startedAt:timestamp}:{}),...(['completed','failed','cancelled'].includes(status)?{finishedAt:timestamp}:{}),...extra}:step)
-  saveRun(run)
+  await saveRun(run)
 }
 
 async function generateAnalysis(input, run, signal) {
   const context = { project:{title:input.project.title,description:input.project.description,domain:input.project.domain,customDomain:input.project.customDomain,durationWeeks:input.project.durationWeeks}, student:{course:input.profile.course,year:input.profile.year,skills:input.profile.skills,priorProjects:input.profile.priorProjects,weeklyHours:input.profile.weeklyHours,assessment:input.profile.assessment} }
   const runAgent = async (id,name,schema,prompt,extra={}) => {
-    setStep(run,id,'running')
-    try { const result=await callAgent({id,name,schema,prompt,context:{...context,...extra},signal}); setStep(run,id,'completed',{summary:`${name} complete.`}); return result }
-    catch(error) { if(error.name==='AbortError') setStep(run,id,'cancelled',{error:'Cancelled by the student.'}); else setStep(run,id,'failed',{error:error.message}); throw error }
+    await setStep(run,id,'running')
+    try { const result=await callAgent({id,name,schema,prompt,context:{...context,...extra},signal}); await setStep(run,id,'completed',{summary:`${name} complete.`}); return result }
+    catch(error) { if(error.name==='AbortError') await setStep(run,id,'cancelled',{error:'Cancelled by the student.'}); else await setStep(run,id,'failed',{error:error.message}); throw error }
   }
   const feasibility=await runAgent('feasibility','Feasibility Analysis',analysisSchema.shape.feasibility,'Return the complete feasibility object from the report contract. Assess technical, skill, time and resource feasibility; use the required verdict labels and explain evidence.')
   const scopeAndStack=await runAgent('scope_tech','Scope and Technology',analysisSchema.shape.scopeAndStack,'Return the complete scopeAndStack object from the report contract. Define problem, users, MVP, boundaries, success criteria and stack. Keep scope realistic.',{feasibility})
@@ -472,7 +472,7 @@ async function generateAnalysis(input, run, signal) {
   } catch(error) {
     if(error.name==='AbortError') throw error
     plan=buildFallbackPlan(input.project,input.profile,scopeAndStack)
-    setStep(run,'planner','completed',{summary:'The AI planner response could not be validated, so a baseline plan was generated from the project scope.',error:undefined})
+    await setStep(run,'planner','completed',{summary:'The AI planner response could not be validated, so a baseline plan was generated from the project scope.',error:undefined})
     console.warn('[Milestone Planning Agent] Using a scope-based fallback plan after provider output could not be validated.')
   }
   const riskContext={
@@ -508,13 +508,13 @@ function buildFallbackPlan(project, profile, scope) {
 
 async function processRun(run,input) {
   const controller=new AbortController(); controllers.set(run.id,controller)
-  if(isCancelled(run.id)) controller.abort()
-  run.status='running'; saveRun(run)
-  try { run.results=await generateAnalysis(input,run,controller.signal); run.status='completed'; run.finishedAt=new Date().toISOString(); saveRun(run); setLatestRunIfNewest(run.projectId, run.id) }
+  if(await isCancelled(run.id)) controller.abort()
+  run.status='running'; await saveRun(run)
+  try { run.results=await generateAnalysis(input,run,controller.signal); run.status='completed'; run.finishedAt=new Date().toISOString(); await saveRun(run); await setLatestRunIfNewest(run.projectId, run.id) }
   catch(error) {
     run.status=error.name==='AbortError'?'cancelled':'failed'
     run.steps=run.steps.map(step=>step.status==='queued'?{...step,status:run.status,finishedAt:new Date().toISOString(),error:run.status==='cancelled'?'Cancelled by the student.':'Not started because an earlier agent failed.'}:step)
-    run.finishedAt=new Date().toISOString(); run.error=error.message; saveRun(run)
+    run.finishedAt=new Date().toISOString(); run.error=error.message; await saveRun(run)
   }
   finally { controllers.delete(run.id) }
 }
@@ -523,9 +523,9 @@ async function processPlanAdjustment(run, { project, profile, progress, latestUp
   const controller = new AbortController()
   controllers.set(run.id, controller)
   run.status = 'running'
-  saveRun(run)
+  await saveRun(run)
   try {
-    setStep(run, 'planner', 'running')
+    await setStep(run, 'planner', 'running')
     const previousResults = run.results
     const context = {
       project: { title: project.title, description: project.description, domain: project.domain, customDomain: project.customDomain, durationWeeks: project.durationWeeks },
@@ -558,8 +558,8 @@ async function processPlanAdjustment(run, { project, profile, progress, latestUp
     run.results = { ...previousResults, plan: { ...plan, milestones } }
     run.status = 'completed'
     run.finishedAt = new Date().toISOString()
-    setStep(run, 'planner', 'completed', { summary: 'Plan adjusted to reflect the latest milestone progress.' })
-    saveRun(run)
+    await setStep(run, 'planner', 'completed', { summary: 'Plan adjusted to reflect the latest milestone progress.' })
+    await saveRun(run)
   } catch (error) {
     if (error.name !== 'AbortError' && run.results?.plan) {
       const statusByWeek=new Map(progress.map(item=>[item.week,item.status]))
@@ -574,14 +574,14 @@ async function processPlanAdjustment(run, { project, profile, progress, latestUp
       run.status='completed'
       run.finishedAt=new Date().toISOString()
       delete run.error
-      setStep(run,'planner','completed',{summary:'Milestone progress was saved. The existing plan was kept because the AI provider could not validate its revision.',error:undefined})
-      saveRun(run)
+      await setStep(run,'planner','completed',{summary:'Milestone progress was saved. The existing plan was kept because the AI provider could not validate its revision.',error:undefined})
+      await saveRun(run)
     } else {
       run.status = 'cancelled'
       run.finishedAt = new Date().toISOString()
       run.error = error.message
-      setStep(run, 'planner', run.status, { error: run.error })
-      saveRun(run)
+      await setStep(run, 'planner', run.status, { error: run.error })
+      await saveRun(run)
     }
   } finally {
     controllers.delete(run.id)
@@ -618,7 +618,7 @@ const server = createServer(async (request, response) => {
       youtubeConfigured: Boolean(youtubeApiKey),
       unsplashConfigured: Boolean(unsplashAccessKey),
       model,
-      database: 'sqlite',
+      database: 'postgres',
     })
     return
   }
@@ -633,7 +633,7 @@ const server = createServer(async (request, response) => {
       if (body.role === 'faculty' && (!facultyAccessCode || body.facultyCode?.trim() !== facultyAccessCode)) throw Object.assign(new Error('The faculty access code is not correct.'),{status:403})
       const profile=body.role==='faculty' ? facultyProfileSchema.parse({specializations:body.specializations ?? [],capacity:body.capacity,department:body.department ?? ''}) : null
       const session=await register({name:body.name,email:body.email,password:body.password,role:body.role})
-      if (profile) { saveFacultyProfile(session.user.id, profile); assignUnassigned() }
+      if (profile) { await saveFacultyProfile(session.user.id, profile); await assignUnassigned() }
       auditLog('auth_register', { userId: session.user.id })
       sendJson(request, response,201,session); return
     }
@@ -656,7 +656,7 @@ const server = createServer(async (request, response) => {
       rate.count+=1; passwordResetAttempts.set(rateKey,rate)
       const token=randomBytes(32).toString('base64url')
       const tokenHash=createHash('sha256').update(token).digest('hex')
-      const user=createPasswordResetToken(normalized,tokenHash,Date.now()+30*60*1000)
+      const user=await createPasswordResetToken(normalized,tokenHash,Date.now()+30*60*1000)
       sendJson(request,response,202,{message:'If an account exists for that email, a password reset link will be sent shortly.'})
       if(user) setImmediate(async()=>{
         try {
@@ -671,7 +671,7 @@ const server = createServer(async (request, response) => {
             html:`<p>Hello ${safeName},</p><p>Use this one-time link to reset your Stratum password. It expires in 30 minutes.</p><p><a href="${resetUrl}">Reset password</a></p><p>If you did not request this, you can ignore this email.</p>`,
           })
         } catch (error) {
-          discardPasswordResetToken(tokenHash)
+          await discardPasswordResetToken(tokenHash)
           const diagnostic = error && typeof error === 'object' ? error : null
           const safeMessage = (typeof diagnostic?.message === 'string' ? diagnostic.message : 'Unknown SMTP error')
             .replaceAll(smtpPass, '[redacted]')
@@ -698,30 +698,30 @@ const server = createServer(async (request, response) => {
       sendJson(request,response,200,{message:'Password updated. Sign in with your new password.'}); return
     }
     if (request.method === 'POST' && url.pathname === '/auth/logout') {
-        const user = authenticate(request);
-        logout(request);
+        const user = await authenticate(request);
+        await logout(request);
         auditLog('auth_logout', { userId: user.id });
         applySecurityHeaders(request, response);
         response.writeHead(204); response.end(); return
     }
     if (url.pathname.startsWith('/faculty')) {
-      const user=authenticate(request)
+      const user=await authenticate(request)
       if (user.role !== 'faculty') throw Object.assign(new Error('Only faculty accounts can open the faculty dashboard.'),{status:403})
-      if (request.method==='GET' && url.pathname==='/faculty/doubt-notifications') { sendJson(request,response,200,listDoubtSessionNotifications(user)); return }
-      if (request.method==='POST' && url.pathname==='/faculty/doubt-notifications/read-all') { markAllDoubtSessionNotificationsRead(user); sendJson(request,response,200,{ok:true}); return }
+      if (request.method==='GET' && url.pathname==='/faculty/doubt-notifications') { sendJson(request,response,200,await listDoubtSessionNotifications(user)); return }
+      if (request.method==='POST' && url.pathname==='/faculty/doubt-notifications/read-all') { await markAllDoubtSessionNotificationsRead(user); sendJson(request,response,200,{ok:true}); return }
       const facultyDoubtNotice=url.pathname.match(/^\/faculty\/doubt-notifications\/([^/]+)\/read$/)
-      if (facultyDoubtNotice && request.method==='PUT') { if(!markDoubtSessionNotificationRead(user,facultyDoubtNotice[1])) throw Object.assign(new Error('Notification not found.'),{status:404}); sendJson(request,response,200,{ok:true}); return }
-      if (request.method==='GET' && url.pathname==='/faculty/doubt-sessions') { sendJson(request,response,200,listDoubtSessions(user)); return }
+      if (facultyDoubtNotice && request.method==='PUT') { if(!await markDoubtSessionNotificationRead(user,facultyDoubtNotice[1])) throw Object.assign(new Error('Notification not found.'),{status:404}); sendJson(request,response,200,{ok:true}); return }
+      if (request.method==='GET' && url.pathname==='/faculty/doubt-sessions') { sendJson(request,response,200,await listDoubtSessions(user)); return }
       if (request.method==='POST' && url.pathname==='/faculty/doubt-sessions') {
         const body=z.object({projectId:z.string().min(1),topic:z.string().trim().min(2).max(300),scheduledAt:z.string().datetime()}).parse(await readJson(request))
-        sendJson(request,response,201,createDoubtSession(user,body.projectId,body.topic,body.scheduledAt)); return
+        sendJson(request,response,201,await createDoubtSession(user,body.projectId,body.topic,body.scheduledAt)); return
       }
       const facultyDoubtDecision=url.pathname.match(/^\/faculty\/doubt-sessions\/([^/]+)\/decision$/)
-      if (facultyDoubtDecision && request.method==='PUT') { const body=z.object({decision:z.enum(['accepted','rejected'])}).parse(await readJson(request)); sendJson(request,response,200,decideDoubtSession(user,facultyDoubtDecision[1],body.decision)); return }
+      if (facultyDoubtDecision && request.method==='PUT') { const body=z.object({decision:z.enum(['accepted','rejected'])}).parse(await readJson(request)); sendJson(request,response,200,await decideDoubtSession(user,facultyDoubtDecision[1],body.decision)); return }
       const facultyDoubtComplete=url.pathname.match(/^\/faculty\/doubt-sessions\/([^/]+)\/complete$/)
-      if (facultyDoubtComplete && request.method==='POST') { sendJson(request,response,200,completeDoubtSession(user,facultyDoubtComplete[1])); return }
+      if (facultyDoubtComplete && request.method==='POST') { sendJson(request,response,200,await completeDoubtSession(user,facultyDoubtComplete[1])); return }
       const facultyDoubtTimeChange=url.pathname.match(/^\/faculty\/doubt-sessions\/([^/]+)\/change-request$/)
-      if (facultyDoubtTimeChange && request.method==='PUT') { const body=z.object({decision:z.enum(['accepted','rejected'])}).parse(await readJson(request)); sendJson(request,response,200,respondToDoubtSessionTimeChange(user,facultyDoubtTimeChange[1],body.decision)); return }
+      if (facultyDoubtTimeChange && request.method==='PUT') { const body=z.object({decision:z.enum(['accepted','rejected'])}).parse(await readJson(request)); sendJson(request,response,200,await respondToDoubtSessionTimeChange(user,facultyDoubtTimeChange[1],body.decision)); return }
       if (request.method === 'POST' && url.pathname === '/faculty/insights') {
         if (!apiKey) throw Object.assign(new Error('AI insights need LLM_API_KEY in the backend environment.'), { status: 503 })
         const body = z.object({
@@ -744,10 +744,10 @@ const server = createServer(async (request, response) => {
         const attempts = insightAttempts.get(user.id) ?? { count: 0, until: 0 }
         if (attempts.until <= Date.now()) { attempts.count = 0; attempts.until = Date.now() + 60000 }
         if (attempts.count >= 10) throw Object.assign(new Error('Too many AI insight requests. Wait a moment and try again.'), { status: 429 })
-        const knownProjects = new Map(listProjectsForFaculty(user.id).map(view => [view.project.id, view]))
+        const knownProjects = new Map((await listProjectsForFaculty(user.id)).map(view => [view.project.id, view]))
         for (const item of body.projects) {
           if (!knownProjects.has(item.id)) {
-            if (getAnyProject(item.id)) throw Object.assign(new Error(DOMAIN_ACCESS_MESSAGE), { status: 403 })
+            if (await getAnyProject(item.id)) throw Object.assign(new Error(DOMAIN_ACCESS_MESSAGE), { status: 403 })
             throw Object.assign(new Error('One or more projects are unavailable. Reload the dashboard and try again.'), { status: 404 })
           }
         }
@@ -770,8 +770,8 @@ const server = createServer(async (request, response) => {
         const context = {
           question: body.question,
           asOf: new Date().toISOString(),
-          projects: body.projects.map(({ id, health }) => {
-            const detail = getAnyProject(id)
+          projects: await Promise.all(body.projects.map(async ({ id, health }) => {
+            const detail = await getAnyProject(id)
             const view = knownProjects.get(id)
             const results = detail.run?.results
             return {
@@ -799,7 +799,7 @@ const server = createServer(async (request, response) => {
               } : null,
               mentor: view.mentor ? { name: view.mentor.name } : null,
             }
-          }),
+          })),
         }
         try {
           const result = await callAgent({
@@ -821,52 +821,52 @@ const server = createServer(async (request, response) => {
           throw error
         }
       }
-      if (request.method==='GET' && url.pathname==='/faculty/projects') { sendJson(request,response,200,listProjectsForFaculty(user.id)); return }
-      if (request.method==='GET' && url.pathname==='/faculty/me') { sendJson(request,response,200,getFacultyProfile(user.id)); return }
+      if (request.method==='GET' && url.pathname==='/faculty/projects') { sendJson(request,response,200,await listProjectsForFaculty(user.id)); return }
+      if (request.method==='GET' && url.pathname==='/faculty/me') { sendJson(request,response,200,await getFacultyProfile(user.id)); return }
       if (request.method==='PUT' && url.pathname==='/faculty/me') {
         const raw=await readJson(request)
         // The department is set once (at sign-up) and then locked; old accounts without one may set it now.
-        const saved=getFacultyProfile(user.id)?.department ?? ''
+        const saved=(await getFacultyProfile(user.id))?.department ?? ''
         const sent=String(raw?.department ?? '').trim()
         if (saved) {
           if (sent && sent.toLowerCase() !== saved.trim().toLowerCase()) throw Object.assign(new Error('The department is set at sign-up and cannot be changed.'),{status:409})
           raw.department=saved
         }
-        const profile=saveFacultyProfile(user.id, facultyProfileSchema.parse(raw))
-        assignUnassigned()
-        sendJson(request,response,200,getFacultyProfile(user.id) ?? profile); return
+        const profile=await saveFacultyProfile(user.id, facultyProfileSchema.parse(raw))
+        await assignUnassigned()
+        sendJson(request,response,200,await getFacultyProfile(user.id) ?? profile); return
       }
-      if (request.method==='GET' && url.pathname==='/faculty/members') { sendJson(request,response,200,facultyMembers()); return }
+      if (request.method==='GET' && url.pathname==='/faculty/members') { sendJson(request,response,200,await facultyMembers()); return }
       const mentorMatch=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/mentor$/)
       if (mentorMatch && request.method==='PUT') {
         const body=z.object({ facultyId: z.string().min(1) }).parse(await readJson(request))
-        const detail=getAnyProject(mentorMatch[1])
+        const detail=await getAnyProject(mentorMatch[1])
         if(!detail) throw Object.assign(new Error('Project not found.'),{status:404})
-        const current=getMentor(mentorMatch[1])
+        const current=await getMentor(mentorMatch[1])
         if (current && current.id!==user.id) throw Object.assign(new Error('Only the current mentor can hand over this student.'),{status:403})
         if (!current && body.facultyId!==user.id) throw Object.assign(new Error('Take the student yourself first, then hand them over.'),{status:403})
-        if (!current) assertFacultyDomainAccess(user.id, detail.project.domain)
-        if (!facultyMembers().some(member=>member.id===body.facultyId)) throw Object.assign(new Error('Faculty member not found.'),{status:404})
-        const mentor=setMentor(mentorMatch[1], body.facultyId, 'manual')
+        if (!current) await assertFacultyDomainAccess(user.id, detail.project.domain)
+        if (!(await facultyMembers()).some(member=>member.id===body.facultyId)) throw Object.assign(new Error('Faculty member not found.'),{status:404})
+        const mentor=await setMentor(mentorMatch[1], body.facultyId, 'manual')
         auditLog('mentor_change', { userId:user.id, projectId:mentorMatch[1], facultyId:body.facultyId })
         sendJson(request,response,200,mentor); return
       }
       const facultyProject=url.pathname.match(/^\/faculty\/projects\/([^/]+)$/)
       if (facultyProject && request.method==='GET') {
-        sendJson(request,response,200,assertFacultyProjectAccess(user.id,facultyProject[1])); return
+        sendJson(request,response,200,await assertFacultyProjectAccess(user.id,facultyProject[1])); return
       }
       const facultyMessages=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/messages$/)
       if (facultyMessages && request.method==='POST') {
         const body=z.object({text:z.string().trim().min(1).max(4000)}).parse(await readJson(request))
-        sendJson(request,response,201,saveFacultyMentorMessage(facultyMessages[1],body.text,user.id)); return
+        sendJson(request,response,201,await saveFacultyMentorMessage(facultyMessages[1],body.text,user.id)); return
       }
       const facultyReports=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/reports$/)
       if (facultyReports && request.method==='GET') {
-        sendJson(request,response,200,listFacultyReports(facultyReports[1],user.id)); return
+        sendJson(request,response,200,await listFacultyReports(facultyReports[1],user.id)); return
       }
       const summaryMatch=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/summary$/)
       if (summaryMatch && request.method==='POST') {
-        const detail=assertFacultyProjectAccess(user.id,summaryMatch[1])
+        const detail=await assertFacultyProjectAccess(user.id,summaryMatch[1])
         if(!apiKey) throw Object.assign(new Error('AI mentor summaries need LLM_API_KEY on the backend.'),{status:503})
         const { project, run, progress } = detail
         const context={
@@ -896,35 +896,35 @@ const server = createServer(async (request, response) => {
           context,
           signal:new AbortController().signal,
         })
-        const summary=saveMentorSummary(project.id,{...result,source:'ai',fingerprint})
+        const summary=await saveMentorSummary(project.id,{...result,source:'ai',fingerprint})
         auditLog('mentor_summary', { userId:user.id, projectId:project.id })
         sendJson(request,response,201,summary); return
       }
       const notesMatch=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/notes$/)
       if (notesMatch && request.method==='POST') {
         const body=z.object({ text: z.string().trim().min(1).max(1000) }).parse(await readJson(request))
-        assertFacultyProjectAccess(user.id,notesMatch[1])
+        await assertFacultyProjectAccess(user.id,notesMatch[1])
         const attempts=noteAttempts.get(user.id) ?? { count: 0, until: 0 }
         if (attempts.until <= Date.now()) { attempts.count = 0; attempts.until = Date.now() + 60000 }
         if (attempts.count >= 20) throw Object.assign(new Error('Too many notes. Wait a moment.'), { status: 429 })
         attempts.count += 1
         noteAttempts.set(user.id, attempts)
-        const note=addFacultyNote(notesMatch[1], user, body.text)
+        const note=await addFacultyNote(notesMatch[1], user, body.text)
         auditLog('faculty_note', { userId:user.id, projectId:notesMatch[1] })
         sendJson(request,response,201,note); return
       }
       const noteMatch=url.pathname.match(/^\/faculty\/projects\/([^/]+)\/notes\/([^/]+)$/)
       if (noteMatch && request.method==='DELETE') {
-        assertFacultyProjectAccess(user.id,noteMatch[1])
-        if(!deleteFacultyNote(noteMatch[1], noteMatch[2], user.id)) throw Object.assign(new Error('Note not found.'),{status:404})
+        await assertFacultyProjectAccess(user.id,noteMatch[1])
+        if(!await deleteFacultyNote(noteMatch[1], noteMatch[2], user.id)) throw Object.assign(new Error('Note not found.'),{status:404})
         response.writeHead(204); response.end(); return
       }
       throw Object.assign(new Error('Endpoint not found.'),{status:404})
     }
 
     if (url.pathname.startsWith('/auth/') || url.pathname.startsWith('/students') || url.pathname.startsWith('/projects') || url.pathname.startsWith('/pipeline-runs')) {
-      const user=authenticate(request)
-      if (request.method==='GET' && url.pathname==='/students/me') { const profile=getProfile(user); if(!profile) throw Object.assign(new Error('You have not created a profile yet.'),{status:404}); sendJson(request, response,200,profile); return }
+      const user=await authenticate(request)
+      if (request.method==='GET' && url.pathname==='/students/me') { const profile=await getProfile(user); if(!profile) throw Object.assign(new Error('You have not created a profile yet.'),{status:404}); sendJson(request, response,200,profile); return }
       if (request.method==='POST' && url.pathname==='/students/quiz-questions') {
         const body=z.object({ skill: z.string().trim().min(2).max(30) }).parse(await readJson(request))
         if(!apiKey) throw Object.assign(new Error('Quiz questions for this skill need LLM_API_KEY on the backend.'),{status:503})
@@ -943,48 +943,48 @@ const server = createServer(async (request, response) => {
         })
         sendJson(request, response, 200, result); return
       }
-      if (request.method==='POST' && url.pathname==='/students') { const body=profileInputSchema.parse(await readJson(request)); body.assessment=assessProfile(body); sendJson(request, response,201,saveProfile(user,body)); return }
+      if (request.method==='POST' && url.pathname==='/students') { const body=profileInputSchema.parse(await readJson(request)); body.assessment=assessProfile(body); sendJson(request, response,201,await saveProfile(user,body)); return }
       const profileMatch=url.pathname.match(/^\/students\/([^/]+)$/)
-      if (profileMatch && request.method==='PUT') { if(!ownsProfile(user,profileMatch[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); const body=profileInputSchema.parse(await readJson(request)); body.assessment=assessProfile(body); sendJson(request, response,200,saveProfile(user,body)); return }
+      if (profileMatch && request.method==='PUT') { if(!await ownsProfile(user,profileMatch[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); const body=profileInputSchema.parse(await readJson(request)); body.assessment=assessProfile(body); sendJson(request, response,200,await saveProfile(user,body)); return }
       const studentProjects=url.pathname.match(/^\/students\/([^/]+)\/projects$/)
-      if (studentProjects && request.method==='GET') { if(!ownsProfile(user,studentProjects[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); sendJson(request, response,200,listProjects(user,studentProjects[1])); return }
+      if (studentProjects && request.method==='GET') { if(!await ownsProfile(user,studentProjects[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); sendJson(request, response,200,await listProjects(user,studentProjects[1])); return }
       const studentDoubtNotifications=url.pathname.match(/^\/students\/([^/]+)\/doubt-notifications$/)
-      if (studentDoubtNotifications && request.method==='GET') { if(!ownsProfile(user,studentDoubtNotifications[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); sendJson(request,response,200,listDoubtSessionNotifications(user)); return }
+      if (studentDoubtNotifications && request.method==='GET') { if(!await ownsProfile(user,studentDoubtNotifications[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); sendJson(request,response,200,await listDoubtSessionNotifications(user)); return }
       const studentDoubtNoticeReadAll=url.pathname.match(/^\/students\/([^/]+)\/doubt-notifications\/read-all$/)
-      if (studentDoubtNoticeReadAll && request.method==='POST') { if(!ownsProfile(user,studentDoubtNoticeReadAll[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); markAllDoubtSessionNotificationsRead(user); sendJson(request,response,200,{ok:true}); return }
+      if (studentDoubtNoticeReadAll && request.method==='POST') { if(!await ownsProfile(user,studentDoubtNoticeReadAll[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); await markAllDoubtSessionNotificationsRead(user); sendJson(request,response,200,{ok:true}); return }
       const studentDoubtNotice=url.pathname.match(/^\/students\/([^/]+)\/doubt-notifications\/([^/]+)\/read$/)
-      if (studentDoubtNotice && request.method==='PUT') { if(!ownsProfile(user,studentDoubtNotice[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); if(!markDoubtSessionNotificationRead(user,studentDoubtNotice[2])) throw Object.assign(new Error('Notification not found.'),{status:404}); sendJson(request,response,200,{ok:true}); return }
+      if (studentDoubtNotice && request.method==='PUT') { if(!await ownsProfile(user,studentDoubtNotice[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); if(!await markDoubtSessionNotificationRead(user,studentDoubtNotice[2])) throw Object.assign(new Error('Notification not found.'),{status:404}); sendJson(request,response,200,{ok:true}); return }
       const studentDoubtSessions=url.pathname.match(/^\/students\/([^/]+)\/doubt-sessions$/)
-      if (studentDoubtSessions && request.method==='GET') { if(!ownsProfile(user,studentDoubtSessions[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); sendJson(request,response,200,listDoubtSessions(user)); return }
+      if (studentDoubtSessions && request.method==='GET') { if(!await ownsProfile(user,studentDoubtSessions[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); sendJson(request,response,200,await listDoubtSessions(user)); return }
       const studentDoubtDecision=url.pathname.match(/^\/students\/([^/]+)\/doubt-sessions\/([^/]+)\/decision$/)
-      if (studentDoubtDecision && request.method==='PUT') { if(!ownsProfile(user,studentDoubtDecision[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); const body=z.object({decision:z.enum(['accepted','rejected'])}).parse(await readJson(request)); sendJson(request,response,200,decideDoubtSession(user,studentDoubtDecision[2],body.decision)); return }
+      if (studentDoubtDecision && request.method==='PUT') { if(!await ownsProfile(user,studentDoubtDecision[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); const body=z.object({decision:z.enum(['accepted','rejected'])}).parse(await readJson(request)); sendJson(request,response,200,await decideDoubtSession(user,studentDoubtDecision[2],body.decision)); return }
       const studentDoubtChangeRequest=url.pathname.match(/^\/students\/([^/]+)\/doubt-sessions\/([^/]+)\/change-request$/)
-      if (studentDoubtChangeRequest && request.method==='POST') { if(!ownsProfile(user,studentDoubtChangeRequest[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); const body=z.object({requestedScheduledAt:z.string().datetime()}).parse(await readJson(request)); sendJson(request,response,200,requestDoubtSessionTimeChange(user,studentDoubtChangeRequest[2],body.requestedScheduledAt)); return }
-      if (request.method==='POST' && url.pathname==='/projects') { const body=projectInputSchema.parse(await readJson(request)); if(!ownsProfile(user,body.studentId)) throw Object.assign(new Error('Profile not found.'),{status:404}); if(body.domain==='other' && !body.customDomain?.trim()) throw Object.assign(new Error('Please specify the project domain.'),{status:422}); const project=createProject(body); assignMentor(project); auditLog('project_create', { userId: user.id, studentId: body.studentId, projectId: project.id, domain: body.domain }); sendJson(request, response,201,project); return }
+      if (studentDoubtChangeRequest && request.method==='POST') { if(!await ownsProfile(user,studentDoubtChangeRequest[1])) throw Object.assign(new Error('Profile not found.'),{status:404}); const body=z.object({requestedScheduledAt:z.string().datetime()}).parse(await readJson(request)); sendJson(request,response,200,await requestDoubtSessionTimeChange(user,studentDoubtChangeRequest[2],body.requestedScheduledAt)); return }
+      if (request.method==='POST' && url.pathname==='/projects') { const body=projectInputSchema.parse(await readJson(request)); if(!await ownsProfile(user,body.studentId)) throw Object.assign(new Error('Profile not found.'),{status:404}); if(body.domain==='other' && !body.customDomain?.trim()) throw Object.assign(new Error('Please specify the project domain.'),{status:422}); const project=await createProject(body); await assignMentor(project); auditLog('project_create', { userId: user.id, studentId: body.studentId, projectId: project.id, domain: body.domain }); sendJson(request, response,201,project); return }
       const projectMatch=url.pathname.match(/^\/projects\/([^/]+)$/)
-      if(projectMatch && request.method==='GET') { const project=getProjectWithMentor(user,projectMatch[1]); if(!project) throw Object.assign(new Error('Project not found.'),{status:404}); sendJson(request, response,200,project); return }
-      if(projectMatch && request.method==='DELETE') { if(!deleteProject(user,projectMatch[1])) throw Object.assign(new Error('Project not found.'),{status:404}); auditLog('project_delete', { userId: user.id, projectId: projectMatch[1] }); applySecurityHeaders(request, response); response.writeHead(204);response.end();return }
+      if(projectMatch && request.method==='GET') { const project=await getProjectWithMentor(user,projectMatch[1]); if(!project) throw Object.assign(new Error('Project not found.'),{status:404}); sendJson(request, response,200,project); return }
+      if(projectMatch && request.method==='DELETE') { if(!await deleteProject(user,projectMatch[1])) throw Object.assign(new Error('Project not found.'),{status:404}); auditLog('project_delete', { userId: user.id, projectId: projectMatch[1] }); applySecurityHeaders(request, response); response.writeHead(204);response.end();return }
       const milestoneListMatch=url.pathname.match(/^\/projects\/([^/]+)\/milestones$/)
       if(milestoneListMatch && request.method==='GET') {
-        if(!getProject(user,milestoneListMatch[1])) throw Object.assign(new Error('Project not found.'),{status:404})
-        sendJson(request, response,200,getMilestoneProgress(user,milestoneListMatch[1])); return
+        if(!await getProject(user,milestoneListMatch[1])) throw Object.assign(new Error('Project not found.'),{status:404})
+        sendJson(request, response,200,await getMilestoneProgress(user,milestoneListMatch[1])); return
       }
       const milestoneMatch=url.pathname.match(/^\/projects\/([^/]+)\/milestones\/(\d+)$/)
       if(milestoneMatch && request.method==='PUT') {
-        const project=getProject(user,milestoneMatch[1]); if(!project) throw Object.assign(new Error('Project not found.'),{status:404})
+        const project=await getProject(user,milestoneMatch[1]); if(!project) throw Object.assign(new Error('Project not found.'),{status:404})
         const week=z.coerce.number().int().min(1).max(24).parse(milestoneMatch[2])
         const body=z.object({status:z.enum(['planned','in-progress','half-done','done'])}).parse(await readJson(request))
-        const previousStatus=getMilestoneProgress(user,project.id).find(item=>item.week===week)?.status
-        const progress=setMilestoneProgress(user,project.id,week,body.status)
+        const previousStatus=(await getMilestoneProgress(user,project.id)).find(item=>item.week===week)?.status
+        const progress=await setMilestoneProgress(user,project.id,week,body.status)
         if(previousStatus===body.status) { sendJson(request,response,200,{progress}); return }
-        const previousRun=project.latestRunId ? getRun(user,project.latestRunId) : null
+        const previousRun=project.latestRunId ? await getRun(user,project.latestRunId) : null
         if(!previousRun?.results) {
           sendJson(request,response,200,{progress,adjustmentUnavailable:'Complete an initial project analysis before the planner can adjust your plan.'}); return
         }
         if(!apiKey) {
           sendJson(request,response,200,{progress,adjustmentUnavailable:'Progress was saved, but plan adjustments require an LLM_API_KEY in the backend environment.'}); return
         }
-        const profile=getProfile(user)
+        const profile=await getProfile(user)
         if(!profile) throw Object.assign(new Error('Student profile not found.'),{status:404})
         const adjustmentRun={
           id:`run_${randomUUID()}`,
@@ -995,9 +995,9 @@ const server = createServer(async (request, response) => {
           createdAt:new Date().toISOString(),
           results:previousRun.results,
         }
-        saveRun(adjustmentRun)
-        setLatestRun(project.id,adjustmentRun.id)
-        const progressSnapshot=getMilestoneProgress(user,project.id)
+        await saveRun(adjustmentRun)
+        await setLatestRun(project.id,adjustmentRun.id)
+        const progressSnapshot=await getMilestoneProgress(user,project.id)
         setImmediate(()=>void processPlanAdjustment(adjustmentRun,{
           project,
           profile,
@@ -1008,18 +1008,18 @@ const server = createServer(async (request, response) => {
       }
       const triggerMatch=url.pathname.match(/^\/projects\/([^/]+)\/pipeline-runs$/)
       if(triggerMatch && request.method==='POST') {
-        const project=getProject(user,triggerMatch[1]); if(!project) throw Object.assign(new Error('Project not found.'),{status:404})
+        const project=await getProject(user,triggerMatch[1]); if(!project) throw Object.assign(new Error('Project not found.'),{status:404})
         if(!apiKey) throw Object.assign(new Error('LLM_API_KEY is not configured on the backend.'),{status:503})
-        const profile=getProfile(user); if(!profile) throw Object.assign(new Error('Student profile not found.'),{status:404})
+        const profile=await getProfile(user); if(!profile) throw Object.assign(new Error('Student profile not found.'),{status:404})
         const createdAt=new Date().toISOString(); const run={id:`run_${randomUUID()}`,projectId:project.id,status:'queued',analysisMode:'live',steps:['feasibility','scope_tech','planner','risk'].map(agentId=>({agentId,status:'queued'})),createdAt}
-        saveRun(run)
-        const previousRun = project.latestRunId ? getRun(user, project.latestRunId) : null
-        if (!previousRun?.results) setLatestRun(project.id, run.id)
+        await saveRun(run)
+        const previousRun = project.latestRunId ? await getRun(user, project.latestRunId) : null
+        if (!previousRun?.results) await setLatestRun(project.id, run.id)
         setImmediate(()=>void processRun(run,{project,profile})); auditLog('pipeline_trigger', { userId: user.id, studentId: profile.id, projectId: project.id, runId: run.id }); sendJson(request, response,201,run); return
       }
       const demoRunMatch=url.pathname.match(/^\/projects\/([^/]+)\/pipeline-runs\/demo$/)
       if(demoRunMatch && request.method==='POST') {
-        const project=getProject(user,demoRunMatch[1]); if(!project) throw Object.assign(new Error('Project not found.'),{status:404})
+        const project=await getProject(user,demoRunMatch[1]); if(!project) throw Object.assign(new Error('Project not found.'),{status:404})
         const body=z.object({results:analysisSchema}).parse(await readJson(request))
         const now=new Date().toISOString()
         const run={
@@ -1032,53 +1032,53 @@ const server = createServer(async (request, response) => {
           finishedAt:now,
           results:body.results,
         }
-        saveRun(run)
-        setLatestRun(project.id,run.id)
+        await saveRun(run)
+        await setLatestRun(project.id,run.id)
         auditLog('pipeline_trigger', { userId:user.id, studentId:project.studentId, projectId:project.id, runId:run.id, status:'demo' })
         sendJson(request,response,201,run); return
       }
       const runMatch=url.pathname.match(/^\/pipeline-runs\/([^/]+)$/)
-      if(runMatch && request.method==='GET') { const run=getRun(user,runMatch[1]); if(!run) throw Object.assign(new Error('Pipeline run not found.'),{status:404}); sendJson(request, response,200,run);return }
+      if(runMatch && request.method==='GET') { const run=await getRun(user,runMatch[1]); if(!run) throw Object.assign(new Error('Pipeline run not found.'),{status:404}); sendJson(request, response,200,run);return }
       const cancelMatch=url.pathname.match(/^\/pipeline-runs\/([^/]+)\/cancel$/)
-      if(cancelMatch && request.method==='POST') { const run=getRun(user,cancelMatch[1]); if(!run) throw Object.assign(new Error('Pipeline run not found.'),{status:404}); if(!requestCancel(user,run.id)) throw Object.assign(new Error('This run is no longer active.'),{status:409}); controllers.get(run.id)?.abort(); auditLog('pipeline_cancel', { userId: user.id, projectId: run.projectId, runId: run.id }); sendJson(request, response,200,{message:'Cancellation requested.'});return }
+      if(cancelMatch && request.method==='POST') { const run=await getRun(user,cancelMatch[1]); if(!run) throw Object.assign(new Error('Pipeline run not found.'),{status:404}); if(!await requestCancel(user,run.id)) throw Object.assign(new Error('This run is no longer active.'),{status:409}); controllers.get(run.id)?.abort(); auditLog('pipeline_cancel', { userId: user.id, projectId: run.projectId, runId: run.id }); sendJson(request, response,200,{message:'Cancellation requested.'});return }
       const studentNotesMatch = url.pathname.match(/^\/projects\/([^/]+)\/notes$/)
       if (studentNotesMatch && request.method === 'GET') {
-        if(!getProject(user,studentNotesMatch[1])) throw Object.assign(new Error('Project not found.'),{status:404})
-        sendJson(request, response, 200, listFacultyNotes(studentNotesMatch[1])); return
+        if(!await getProject(user,studentNotesMatch[1])) throw Object.assign(new Error('Project not found.'),{status:404})
+        sendJson(request, response, 200, await listFacultyNotes(studentNotesMatch[1])); return
       }
       const chatMatch = url.pathname.match(/^\/projects\/([^/]+)\/mentor\/messages$/)
-      if (chatMatch && request.method === 'GET') { sendJson(request, response, 200, getMentorMessages(user, chatMatch[1])); return }
+      if (chatMatch && request.method === 'GET') { sendJson(request, response, 200, await getMentorMessages(user, chatMatch[1])); return }
       if (chatMatch && request.method === 'POST') {
         const body = z.object({ text: z.string().trim().min(1).max(2000) }).parse(await readJson(request))
-        const project=getProject(user,chatMatch[1])
+        const project=await getProject(user,chatMatch[1])
         if(!project) throw Object.assign(new Error('Project not found.'),{status:404})
         const key = `${user.id}:${chatMatch[1]}`
         const attempts = mentorAttempts.get(key) ?? { count: 0, until: 0 }
         if (attempts.until <= Date.now()) { attempts.count = 0; attempts.until = Date.now() + 60000 }
         if (attempts.count >= 10) throw Object.assign(new Error('Too many mentor messages. Wait a moment.'), { status: 429 })
-        const studentMessage=saveMentorMessage(user,project.id,'student',body.text)
-        const profile=getProfile(user)
-        const latestRun=project.latestRunId ? getRun(user,project.latestRunId) : null
-        const history=getMentorMessages(user,project.id).slice(-12)
+        const studentMessage=await saveMentorMessage(user,project.id,'student',body.text)
+        const profile=await getProfile(user)
+        const latestRun=project.latestRunId ? await getRun(user,project.latestRunId) : null
+        const history=(await getMentorMessages(user,project.id)).slice(-12)
         const context={
           project:{title:project.title,description:project.description,domain:project.customDomain||project.domain,durationWeeks:project.durationWeeks},
           student:profile?{course:profile.course,year:profile.year,skills:profile.skills,weeklyHours:profile.weeklyHours,priorProjects:profile.priorProjects,assessment:profile.assessment}:null,
           blueprint:latestRun?.results ?? null,
           progress:{
             currentWeek:Math.min(project.durationWeeks,Math.max(1,Math.floor((Date.now()-new Date(project.createdAt).getTime())/(7*24*60*60*1000))+1)),
-            milestones:getMilestoneProgress(user,project.id).map(item=>({week:item.week,status:item.status})),
+            milestones:(await getMilestoneProgress(user,project.id)).map(item=>({week:item.week,status:item.status})),
           },
           conversation:history.map(message=>({role:message.role,text:message.text})),
         }
         if (!apiKey) {
           const currentPlan = latestRun?.results?.plan
-          const completedWeeks = new Set(getMilestoneProgress(user, project.id).filter(item => item.status === 'done').map(item => item.week))
+          const completedWeeks = new Set((await getMilestoneProgress(user, project.id)).filter(item => item.status === 'done').map(item => item.week))
           const next = currentPlan?.milestones.find(item => !completedWeeks.has(item.week))
           const isError = /\berror\b|exception|failed|bug|crash/i.test(body.text)
           const replyText = isError
             ? `Built-in mentor (live AI not configured): I can't inspect code or run a live diagnosis here. Please paste the exact error text and the code around the line it mentions. For ${project.title}, keep the next step small${next ? `: ${next.tasks[0]}` : ''}.`
             : `Built-in mentor (live AI not configured): For ${project.title}, ${next ? `focus on Week ${next.week}, “${next.title}”. A useful next task is: ${next.tasks[0]}` : 'review your project blueprint and choose the next small task to test'}.`
-          const mentorReply=saveMentorMessage(user,project.id,'mentor',replyText)
+          const mentorReply=await saveMentorMessage(user,project.id,'mentor',replyText)
           attempts.count+=1
           mentorAttempts.set(key,attempts)
           auditLog('mentor_reply', { userId:user.id, studentId:profile?.id, projectId:project.id })
@@ -1093,7 +1093,7 @@ const server = createServer(async (request, response) => {
             context,
             signal:new AbortController().signal,
           })
-          const mentorReply=saveMentorMessage(user,project.id,'mentor',mentorResult.reply)
+          const mentorReply=await saveMentorMessage(user,project.id,'mentor',mentorResult.reply)
           attempts.count+=1
           mentorAttempts.set(key,attempts)
           auditLog('mentor_reply', { userId:user.id, studentId:profile?.id, projectId:project.id })
@@ -1106,15 +1106,15 @@ const server = createServer(async (request, response) => {
       }
       const workspaceMatch = url.pathname.match(/^\/projects\/([^/]+)\/workspace$/)
       if (workspaceMatch && request.method === 'POST') {
-        const project = getProject(user, workspaceMatch[1])
+        const project = await getProject(user, workspaceMatch[1])
         if (!project) throw Object.assign(new Error('Project not found.'), { status: 404 })
-        const latestRun = project.latestRunId ? getRun(user, project.latestRunId) : null
+        const latestRun = project.latestRunId ? await getRun(user, project.latestRunId) : null
         if (!latestRun?.results) throw Object.assign(new Error('Complete project analysis before opening its visualization workspace.'), { status: 409 })
         if (!apiKey) {
           sendJson(request, response, 200, { ...buildDemoWorkspace(project, latestRun.results), generationMode: 'demo' })
           return
         }
-        const profile = getProfile(user)
+        const profile = await getProfile(user)
         const context = {
           project: { title: project.title, description: project.description, domain: project.customDomain || project.domain, durationWeeks: project.durationWeeks },
           student: profile ? { skills: profile.skills, weeklyHours: profile.weeklyHours, priorProjects: profile.priorProjects, assessment: profile.assessment } : null,
@@ -1134,7 +1134,7 @@ const server = createServer(async (request, response) => {
       }
       const youtubeMatch = url.pathname.match(/^\/projects\/([^/]+)\/youtube$/)
       if (youtubeMatch && request.method === 'GET') {
-        if (!getProject(user, youtubeMatch[1])) throw Object.assign(new Error('Project not found.'), { status: 404 })
+        if (!await getProject(user, youtubeMatch[1])) throw Object.assign(new Error('Project not found.'), { status: 404 })
         if (!youtubeApiKey) throw Object.assign(new Error('YouTube API is not configured. Use the YouTube search fallback.'), { status: 503 })
         const query = (url.searchParams.get('q') ?? '').trim().slice(0, 120)
         if (!query) throw Object.assign(new Error('Enter a search query.'), { status: 422 })
@@ -1144,7 +1144,7 @@ const server = createServer(async (request, response) => {
       }
       const galleryMatch = url.pathname.match(/^\/projects\/([^/]+)\/gallery$/)
       if (galleryMatch && request.method === 'GET') {
-        const project = getProject(user, galleryMatch[1])
+        const project = await getProject(user, galleryMatch[1])
         if (!project) throw Object.assign(new Error('Project not found.'), { status: 404 })
         if (!unsplashAccessKey) throw Object.assign(new Error('Visual search API is not configured. Curated references remain available.'), { status: 503 })
         const query = (url.searchParams.get('q') || project.title).trim().slice(0, 120)
@@ -1153,12 +1153,12 @@ const server = createServer(async (request, response) => {
         return
       }
       const reportListMatch = url.pathname.match(/^\/projects\/([^/]+)\/reports$/)
-      if (reportListMatch && request.method === 'GET') { sendJson(request, response, 200, listReports(user, reportListMatch[1])); return }
+      if (reportListMatch && request.method === 'GET') { sendJson(request, response, 200, await listReports(user, reportListMatch[1])); return }
       if (reportListMatch && request.method === 'POST') {
         const body = z.object({ kind: z.enum(['synopsis', 'methodology', 'progress', 'final']) }).parse(await readJson(request))
-        const project=getProject(user,reportListMatch[1])
+        const project=await getProject(user,reportListMatch[1])
         if(!project) throw Object.assign(new Error('Project not found.'),{status:404})
-        const run = project.latestRunId ? getRun(user,project.latestRunId) : null
+        const run = project.latestRunId ? await getRun(user,project.latestRunId) : null
         if (body.kind !== 'synopsis' && !run?.results) throw Object.assign(new Error('Report unavailable.'), { status: 409 })
         const key = `${user.id}:${reportListMatch[1]}`
         const attempts = reportGenAttempts.get(key) ?? { count: 0, until: 0 }
@@ -1169,10 +1169,10 @@ const server = createServer(async (request, response) => {
         }
         if (attempts.count >= 10) throw Object.assign(new Error('Too many report requests. Wait a moment.'), { status: 429 })
         try {
-          const progress=getMilestoneProgress(user,project.id)
+          const progress=await getMilestoneProgress(user,project.id)
           const content=buildProjectReport(body.kind,project,run?.results ?? null,progress)
-          const report = saveReport(user, reportListMatch[1], body.kind, content)
-          auditLog('report_generate', { userId: user.id, studentId: getProject(user, reportListMatch[1])?.studentId, projectId: reportListMatch[1], kind: body.kind })
+          const report = await saveReport(user, reportListMatch[1], body.kind, content)
+          auditLog('report_generate', { userId: user.id, studentId: (await getProject(user, reportListMatch[1]))?.studentId, projectId: reportListMatch[1], kind: body.kind })
           sendJson(request, response, 201, report)
           attempts.count += 1
           reportGenAttempts.set(key, attempts)
