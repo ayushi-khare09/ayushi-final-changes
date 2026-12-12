@@ -144,6 +144,19 @@ const recommendationSchema = z.object({
   compatibility: z.string().min(1),
 })
 const scoreSchema = z.object({ score: z.number().min(0).max(100), summary: z.string().min(1) })
+// Models often return severities like 'High', 'CRITICAL' or 'Severe'; canonicalize before the enum check.
+const normalizeRiskSeverity = (value) => {
+  if (typeof value !== 'string') return value
+  const normalized = value.trim().toLowerCase()
+  return normalized === 'critical' || normalized === 'severe' ? 'high' : normalized
+}
+const riskSeverityRank = (value) => ({ high: 3, medium: 2, low: 1 })[normalizeRiskSeverity(value)] ?? 0
+const fallbackRiskSummary = (risks) => {
+  const list = Array.isArray(risks) ? risks.filter(item => item && typeof item.title === 'string' && item.title.trim()) : []
+  if (!list.length) return 'No specific risks were reported for this project.'
+  const top = [...list].sort((a, b) => riskSeverityRank(b.severity) - riskSeverityRank(a.severity)).slice(0, 3)
+  return `Top risks: ${top.map(item => `${item.title.trim()} (${normalizeRiskSeverity(item.severity)})`).join(', ')}.`
+}
 const analysisSchema = z.object({
   feasibility: z.object({
     score: z.number().int().min(0).max(100),
@@ -199,14 +212,18 @@ const analysisSchema = z.object({
       riskMitigation: z.string().optional(),
     })).min(1),
   }),
-  risk: z.object({
+  risk: z.preprocess((value) => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return value
+    const summary = typeof value.summary === 'string' ? value.summary.trim() : ''
+    return summary ? value : { ...value, summary: fallbackRiskSummary(value.risks) }
+  }, z.object({
     risks: z.array(z.object({
       title: z.string().min(1),
-      severity: z.enum(['low', 'medium', 'high']),
+      severity: z.preprocess(normalizeRiskSeverity, z.enum(['low', 'medium', 'high'])),
       mitigation: z.string().min(1),
     })),
     summary: z.string().min(1),
-  }),
+  })),
 }).superRefine((result, context) => {
   if (result.plan.totalWeeks !== result.plan.milestones.length) {
     context.addIssue({ code: 'custom', message: 'Milestone count must match totalWeeks', path: ['plan', 'milestones'] })

@@ -43,7 +43,8 @@ before(async()=>{
     providerContexts.push({system,context})
     let response={invalid:true}
     if(payload.messages.length>2) retryMessages.push(payload.messages.at(-1).content)
-    if(providerMode==='analysis') response=analysisReply(system,context)
+    if(providerMode==='analysis'||providerMode==='risk-normalize') response=analysisReply(system,context)
+    if(providerMode==='risk-normalize'&&system.includes('Risk Assessment specialist')) response={risks:[{title:'Testing time',severity:'CRITICAL',mitigation:'Test every week.'},{title:'Scope creep',severity:'Medium',mitigation:'Freeze the MVP.'},{title:'Minor clutter',severity:'low',mitigation:'Tidy up.'}]}
     if(providerMode==='mentor'&&system.includes('Academic Project Mentor')) response={reply:'Start with one small test of the attendance flow, then discuss the result at your next check-in.'}
     if(providerMode==='insights'&&system.includes('Faculty Project Insights')) response={
       answer:'The attendance project has no recorded milestone updates yet. Its dashboard health is needs attention, so first confirm whether work has started.',
@@ -506,6 +507,18 @@ test('audit logs never contain sensitive data',async()=>{
 
 test('audit logger failures do not break app',async()=>{
   assert.ok(true,'Verified by source: auditLog wrapped in try/catch')
+})
+
+test('risk agent output is normalized: severities canonicalized and a missing summary generated from the top risks',async()=>{
+  providerMode='risk-normalize'; feasibilityCalls=0
+  try {
+    const {student,project}=await createStudentProject('risk-normalize@example.test','Risk normalization project')
+    const run=await (await request(`/projects/${project.id}/pipeline-runs`,{method:'POST',token:student.token})).json()
+    const finished=await waitForRun(run.id,student.token)
+    assert.equal(finished.status,'completed',finished.error)
+    assert.deepEqual(finished.results.risk.risks.map(item=>item.severity),['high','medium','low'])
+    assert.match(finished.results.risk.summary,/Top risks: Testing time \(high\), Scope creep \(medium\), Minor clutter \(low\)\./)
+  } finally { providerMode='invalid' }
 })
 
 test('end to end: idea, four agents, progress, mentor, report, then faculty monitoring with an AI summary',async()=>{
